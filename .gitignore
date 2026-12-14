@@ -1,0 +1,31 @@
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+key.properties
+
+# Laravel
+backend/vendor/
+backend/storage/app/backups/
+backend/storage/app/payment-proofs/
+backend/storage/app/receipts/
+backend/storage/app/chat-attachments/
+backend/storage/logs/
+backend/bootstrap/cache/*.php
+lpk_laravel_base/
+
+# Flutter / Android
+mobile/.dart_tool/
+mobile/.packages
+mobile/build/
+lpk_flutter_base/
+*.apk
+*.aab
+
+# OS & IDE
+.DS_Store
+.idea/
+.vscode/
+*.swp

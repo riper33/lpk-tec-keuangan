@@ -1,0 +1,26 @@
+{
+  "name": "LPK Tokyo Education Centre — Laporan Keuangan",
+  "short_name": "TEC Keuangan",
+  "description": "Aplikasi internal Tim Admin & Sachou LPK Tokyo Education Centre untuk laporan keuangan dan pembayaran siswa.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#F8FAFC",
+  "theme_color": "#1E3A8A",
+  "lang": "id",
+  "icons": [
+    {
+      "src": "./icons/logo-tec.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

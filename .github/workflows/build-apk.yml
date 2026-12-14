@@ -1,0 +1,74 @@
+name: Build Android APK (Flutter)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'mobile/**'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+    inputs:
+      api_base_url:
+        description: 'Base URL REST API Laravel (mis. https://api.namalpk.co.id/api/v1)'
+        required: false
+        default: 'https://api.namalpk.co.id/api/v1'
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          channel: 'stable'
+          cache: true
+
+      - name: Siapkan kerangka Android & salin kode mobile/
+        run: |
+          flutter create --org id.co.lpk --platforms=android lpk_flutter_base
+          cp -R mobile/lib/* lpk_flutter_base/lib/
+          cp mobile/pubspec.yaml lpk_flutter_base/pubspec.yaml
+
+          # Tambahkan izin INTERNET dan CAMERA bila belum ada di AndroidManifest.xml
+          MANIFEST=lpk_flutter_base/android/app/src/main/AndroidManifest.xml
+          grep -q 'android.permission.INTERNET' "$MANIFEST" || \
+            sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' "$MANIFEST"
+          grep -q 'android.permission.CAMERA' "$MANIFEST" || \
+            sed -i 's|<application|<uses-permission android:name="android.permission.CAMERA"/>\n    <application|' "$MANIFEST"
+
+          # Pastikan minSdk minimal 21 (dibutuhkan mobile_scanner & flutter_secure_storage)
+          GRADLE=lpk_flutter_base/android/app/build.gradle
+          sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 21/' "$GRADLE" || true
+
+      - name: Install dependencies
+        working-directory: lpk_flutter_base
+        run: flutter pub get
+
+      - name: Flutter analyze (cek error/warning)
+        working-directory: lpk_flutter_base
+        run: flutter analyze --no-fatal-infos
+
+      - name: Build APK Release
+        working-directory: lpk_flutter_base
+        env:
+          API_URL: ${{ github.event.inputs.api_base_url || vars.API_BASE_URL || 'https://api.namalpk.co.id/api/v1' }}
+        run: |
+          flutter build apk --release --dart-define=API_BASE_URL="$API_URL"
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lpk-keuangan-apk
+          path: lpk_flutter_base/build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 30

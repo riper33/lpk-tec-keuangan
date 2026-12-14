@@ -1,0 +1,2139 @@
+(function () {
+  'use strict';
+
+  const CFG = window.LPK_CONFIG;
+  let deferredInstallPrompt = null;
+
+  // ===================== HELPERS =====================
+  const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+
+  const rupiah = (n) => 'Rp' + Math.round(Number(n || 0)).toLocaleString('id-ID');
+  const signedRupiah = (n) => n < 0 ? '-' + rupiah(Math.abs(n)) : (n > 0 ? '+' + rupiah(n) : rupiah(0));
+
+  const fmtDate = (raw) => {
+    if (!raw) return '-';
+    const d = new Date(raw.length === 10 ? raw + 'T00:00:00' : raw);
+    if (Number.isNaN(d.getTime())) return raw;
+    return d.toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' });
+  };
+
+  const fmtDateTime = (raw) => {
+    if (!raw) return '-';
+    const d = new Date(raw);
+    if (Number.isNaN(d.getTime())) return raw;
+    return d.toLocaleString('id-ID', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  };
+
+  const statusLabel = (s) => ({
+    belum_bayar: 'Belum Bayar', sebagian: 'Sebagian', menunggu: 'Menunggu Sachou',
+    lunas: 'Lunas', terlambat: 'Terlambat', batal: 'Batal',
+    paid: 'Lunas', pending: 'Menunggu Sachou', rejected: 'Ditolak', expired: 'Kedaluwarsa',
+    cancelled: 'Dibatalkan', belum_diajukan: 'Belum Diajukan', proses: 'Proses COE',
+    turun: 'COE Turun', ditolak: 'COE Ditolak',
+  }[s] || String(s || '-').toUpperCase());
+
+  const badge = (s) => `<span class="badge b-${esc(s)}">${esc(statusLabel(s))}</span>`;
+
+  const roleLabel = (r) => r === 'sachou' ? 'SACHOU (FULL AKSES)' : 'ADMIN / BENDAHARA';
+
+  const waUrl = (phone, msg) => {
+    if (!phone) return null;
+    let d = String(phone).replace(/\D+/g, '');
+    if (!d) return null;
+    if (d.startsWith('0')) d = '62' + d.slice(1);
+    else if (!d.startsWith('62')) d = '62' + d;
+    return `https://wa.me/${d}?text=${encodeURIComponent(msg)}`;
+  };
+
+  const uuid = () => (crypto && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+      const r = Math.random() * 16 | 0;
+      return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
+    });
+
+  // Deterministic lightweight hash for Audit Log tamper-evidence chain
+  function simpleHash(str) {
+    let h1 = 0xdeadbeef ^ str.length;
+    let h2 = 0x41c6ce57 ^ str.length;
+    for (let i = 0, ch; i < str.length; i++) {
+      ch = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0');
+  }
+
+  function ensureAuditChain() {
+    // Chain oldest -> newest (auditLogs disimpan newest first)
+    const asc = [...db.auditLogs].reverse();
+    let prev = 'GENESIS-00000000';
+    for (const log of asc) {
+      if (!log.prev_hash || !log.hash) {
+        log.prev_hash = prev;
+        log.hash = simpleHash(`${prev}|${log.id}|${log.actor}|${log.action}|${log.entity}|${log.reason}|${log.created_at}`);
+      }
+      prev = log.hash;
+    }
+  }
+
+  function verifyAuditChain() {
+    const asc = [...db.auditLogs].reverse();
+    let prev = 'GENESIS-00000000';
+    for (const log of asc) {
+      const expected = simpleHash(`${prev}|${log.id}|${log.actor}|${log.action}|${log.entity}|${log.reason}|${log.created_at}`);
+      if (log.prev_hash !== prev || log.hash !== expected) {
+        return { valid: false, brokenId: log.id };
+      }
+      prev = log.hash;
+    }
+    return { valid: true, count: asc.length };
+  }
+
+  const toast = (msg, type = 'info') => {
+    const root = document.getElementById('toast-root');
+    const el = document.createElement('div');
+    el.className = `toast ${type}`;
+    el.textContent = msg;
+    root.appendChild(el);
+    setTimeout(() => el.remove(), 3600);
+  };
+
+  // ===================== STATE & AUTH HASH =====================
+  async function sha256Hex(text) {
+    const data = new TextEncoder().encode((CFG.authSalt || '') + String(text));
+    const buf = await crypto.subtle.digest('SHA-256', data);
+    return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  const loadState = () => {
+    try {
+      const raw = localStorage.getItem(CFG.storageKeyState);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed.users?.some((u) => u.role === 'sachou' && u.password_hash)) {
+          return parsed;
+        }
+      }
+    } catch (_) {}
+    const seed = window.LPK_DEMO_SEED();
+    localStorage.setItem(CFG.storageKeyState, JSON.stringify(seed));
+    return seed;
+  };
+
+  let db = loadState();
+  ensureAuditChain();
+  const saveState = () => localStorage.setItem(CFG.storageKeyState, JSON.stringify(db));
+
+  let session = (() => {
+    try {
+      const s = JSON.parse(localStorage.getItem(CFG.storageKeySession) || 'null');
+      if (s?.user && !['sachou', 'admin'].includes(s.user.role)) return null;
+      return s;
+    } catch (_) { return null; }
+  })();
+  const saveSession = (s) => {
+    session = s;
+    if (s) localStorage.setItem(CFG.storageKeySession, JSON.stringify(s));
+    else localStorage.removeItem(CFG.storageKeySession);
+  };
+
+  const isSachou = () => session?.user?.role === 'sachou';
+  const requireSachou = (actionLabel) => {
+    if (!isSachou()) {
+      toast(`Akses dibatasi: "${actionLabel}" hanya dapat dilakukan oleh SACHOU.`, 'error');
+      return false;
+    }
+    return true;
+  };
+
+  const ui = {
+    tab: 'home',
+    month: '2026-12',
+    studentFilter: { search: '', class_id: '', entry_year: '' },
+    studentDetailId: null,
+    studentDetailTab: 'invoices',
+    reportTab: 'monthly-variance',
+    reportFilter: { class_id: '', entry_year: '', method: '', date_from: '', date_to: '' },
+    apiUrl: localStorage.getItem(CFG.storageKeyApiUrl) || CFG.defaultApiBaseUrl || '',
+    installBannerDismissed: false,
+  };
+
+  const addAudit = (action, entity, reason) => {
+    const prevHash = db.auditLogs[0]?.hash || 'GENESIS-00000000';
+    const id = (db.auditLogs[0]?.id || 0) + 1;
+    const actor = session?.user?.name || 'system';
+    const role = session?.user?.role || 'system';
+    const created_at = new Date().toISOString();
+    const hash = simpleHash(`${prevHash}|${id}|${actor}|${action}|${entity}|${reason}|${created_at}`);
+    db.auditLogs.unshift({ id, actor, role, action, entity, reason, created_at, prev_hash: prevHash, hash });
+  };
+
+  const syncInvoice = (inv) => {
+    if (!inv || inv.status === 'batal') return;
+    const paid = db.payments
+      .filter((p) => p.invoice_id === inv.id && p.status === 'paid')
+      .reduce((acc, p) => acc + p.gross_amount, 0);
+    const hasPending = db.payments.some((p) => p.invoice_id === inv.id && p.status === 'pending');
+    inv.paid_amount = Math.min(paid, inv.target_amount);
+    if (inv.paid_amount >= inv.target_amount) inv.status = 'lunas';
+    else if (hasPending) inv.status = 'menunggu';
+    else if (inv.paid_amount > 0) inv.status = 'sebagian';
+    else if (inv.due_date && inv.due_date < new Date().toISOString().slice(0, 10)) inv.status = 'terlambat';
+    else inv.status = 'belum_bayar';
+  };
+
+  const nextId = (arr) => arr.reduce((m, x) => Math.max(m, x.id || 0), 0) + 1;
+  const getStudent = (id) => db.students.find((s) => s.id === Number(id));
+  const getClass = (id) => db.classes.find((c) => c.id === Number(id));
+  const remaining = (inv) => inv.status === 'batal' ? 0 : Math.max(0, inv.target_amount - inv.paid_amount);
+
+  // ===================== CALCULATIONS =====================
+  function calcMonthlyVariance(month, filters = {}) {
+    const start = `${month}-01`;
+    const end = `${month}-31`;
+    const invoices = db.invoices.filter((inv) => {
+      if (inv.status === 'batal') return false;
+      if (!inv.due_date || inv.due_date < start || inv.due_date > end) return false;
+      const st = getStudent(inv.student_id);
+      if (filters.class_id && st?.class_id !== Number(filters.class_id)) return false;
+      if (filters.entry_year && st?.entry_year !== Number(filters.entry_year)) return false;
+      return true;
+    });
+
+    let target = 0, realized = 0;
+    const shortfall = [];
+    for (const inv of invoices) {
+      target += inv.target_amount;
+      realized += inv.paid_amount;
+      const diff = inv.target_amount - inv.paid_amount;
+      if (diff > 0) {
+        const st = getStudent(inv.student_id);
+        const cls = getClass(st?.class_id);
+        const msg = `Halo ${st.full_name}, pengingat pembayaran dari LPK untuk ${inv.stage_label}: target ${rupiah(inv.target_amount)}, sudah masuk ${rupiah(inv.paid_amount)}, kekurangan ${rupiah(diff)} (jatuh tempo ${fmtDate(inv.due_date)}). Jika sudah transfer manual, mohon kirim bukti transfer ke WhatsApp ini. Terima kasih.`;
+        shortfall.push({
+          student_id: st.id, nis: st.nis, full_name: st.full_name, phone: st.phone,
+          class_name: cls?.name || '-', entry_year: st.entry_year,
+          invoice_id: inv.id, invoice_number: inv.invoice_number, stage_label: inv.stage_label,
+          target_amount: inv.target_amount, paid_amount: inv.paid_amount,
+          shortfall_amount: diff, status: inv.status, due_date: inv.due_date,
+          wa: waUrl(st.phone, msg),
+        });
+      }
+    }
+
+    const paidThisMonth = db.payments.filter((p) => {
+      if (p.status !== 'paid' || !p.paid_at) return false;
+      if (!p.paid_at.startsWith(month)) return false;
+      const st = getStudent(p.student_id);
+      if (filters.class_id && st?.class_id !== Number(filters.class_id)) return false;
+      if (filters.entry_year && st?.entry_year !== Number(filters.entry_year)) return false;
+      return true;
+    });
+
+    const feeTotal = paidThisMonth.reduce((a, p) => a + (p.gateway_fee || 0), 0);
+    const cashGross = paidThisMonth.reduce((a, p) => a + p.gross_amount, 0);
+    const cashNet = paidThisMonth.reduce((a, p) => a + (p.net_amount ?? p.gross_amount), 0);
+
+    return {
+      target, realized, variance: realized - target, feeTotal, cashGross, cashNet,
+      pct: target > 0 ? (realized / target) * 100 : 0,
+      shortfall,
+    };
+  }
+
+  function calcTransactions(filters = {}) {
+    return db.payments.filter((p) => {
+      if (p.status !== 'paid') return false;
+      const st = getStudent(p.student_id);
+      const dt = (p.paid_at || '').slice(0, 10);
+      if (filters.class_id && st?.class_id !== Number(filters.class_id)) return false;
+      if (filters.entry_year && st?.entry_year !== Number(filters.entry_year)) return false;
+      if (filters.method && p.method !== filters.method) return false;
+      if (filters.date_from && dt < filters.date_from) return false;
+      if (filters.date_to && dt > filters.date_to) return false;
+      return true;
+    }).sort((a, b) => (b.paid_at || '').localeCompare(a.paid_at || ''));
+  }
+
+  function calcArrears(filters = {}) {
+    const today = new Date().toISOString().slice(0, 10);
+    return db.invoices.filter((inv) => {
+      if (!['belum_bayar', 'sebagian', 'terlambat', 'menunggu'].includes(inv.status)) return false;
+      const st = getStudent(inv.student_id);
+      if (filters.class_id && st?.class_id !== Number(filters.class_id)) return false;
+      if (filters.entry_year && st?.entry_year !== Number(filters.entry_year)) return false;
+      if (filters.date_from && (inv.due_date || '') < filters.date_from) return false;
+      if (filters.date_to && (inv.due_date || '') > filters.date_to) return false;
+      return true;
+    }).map((inv) => ({
+      ...inv,
+      days_overdue: inv.due_date && inv.due_date < today
+        ? Math.round((new Date(today) - new Date(inv.due_date)) / 86400000) : 0,
+    }));
+  }
+
+  function calcStageSummary(filters = {}) {
+    const map = {};
+    for (const inv of db.invoices) {
+      if (inv.status === 'batal') continue;
+      const st = getStudent(inv.student_id);
+      if (filters.class_id && st?.class_id !== Number(filters.class_id)) continue;
+      if (filters.entry_year && st?.entry_year !== Number(filters.entry_year)) continue;
+      const key = `${inv.payment_type}|${inv.stage_number}|${inv.stage_label}`;
+      if (!map[key]) {
+        map[key] = {
+          payment_type: inv.payment_type === 'job' ? 'Penempatan Job' : 'Biaya Belajar LPK',
+          stage_number: inv.stage_number, stage_label: inv.stage_label,
+          count: 0, target: 0, paid: 0, remaining: 0,
+        };
+      }
+      map[key].count++;
+      map[key].target += inv.target_amount;
+      map[key].paid += inv.paid_amount;
+      map[key].remaining += remaining(inv);
+    }
+    return Object.values(map).sort((a, b) => a.payment_type.localeCompare(b.payment_type) || a.stage_number - b.stage_number);
+  }
+
+  function calcJobPlacements(filters = {}) {
+    return db.students.filter((st) => {
+      if (!st.placement && st.status !== 'dapat_job') return false;
+      if (filters.class_id && st.class_id !== Number(filters.class_id)) return false;
+      if (filters.entry_year && st.entry_year !== Number(filters.entry_year)) return false;
+      return true;
+    }).map((st) => {
+      const jobInvs = db.invoices.filter((i) => i.student_id === st.id && i.payment_type === 'job' && i.status !== 'batal');
+      const allPaid = db.invoices.filter((i) => i.student_id === st.id && i.status !== 'batal').reduce((a, i) => a + i.paid_amount, 0);
+      const highestPhase = jobInvs.filter((i) => i.paid_amount > 0).reduce((m, i) => Math.max(m, i.stage_number), 0);
+      return {
+        ...st,
+        class_name: getClass(st.class_id)?.name || '-',
+        highest_phase: highestPhase,
+        job_target: jobInvs.reduce((a, i) => a + i.target_amount, 0),
+        job_paid: jobInvs.reduce((a, i) => a + i.paid_amount, 0),
+        job_remaining: jobInvs.reduce((a, i) => a + remaining(i), 0),
+        all_paid: allPaid,
+      };
+    });
+  }
+
+  // ===================== MODAL =====================
+  const modalRoot = document.getElementById('modal-root');
+  const modalCard = document.getElementById('modal-card');
+
+  const openModal = (html, afterRender) => {
+    modalCard.innerHTML = html;
+    modalRoot.classList.remove('hidden');
+    if (afterRender) afterRender(modalCard);
+  };
+  const closeModal = () => {
+    modalRoot.classList.add('hidden');
+    modalCard.innerHTML = '';
+  };
+  modalRoot.addEventListener('click', (e) => {
+    if (e.target === modalRoot) closeModal();
+  });
+
+  // ===================== STRUCTURED EXCEL (.XLS) & PDF EXPORT =====================
+  function buildReportDocumentHtml(doc, forExcel = false) {
+    const colCount = doc.columns.length;
+    const logoUrl = new URL(CFG.logoPath, window.location.href).href;
+
+    const summaryCells = (doc.summary || []).map(([k, v, cls]) => {
+      const topColor = cls === 'danger' ? '#DC2626' : (cls === 'success' ? '#059669' : '#1E3A8A');
+      const valColor = cls === 'danger' ? '#B91C1C' : (cls === 'success' ? '#047857' : '#0F172A');
+      return `<td class="${cls === 'danger' ? 'kpi-danger' : (cls === 'success' ? 'kpi-success' : '')}" style="padding:7px 10px;border:1px solid #CBD5E1;border-top:3px solid ${topColor};background:#F8FAFC;">
+         <div class="rpt-kpi-lbl" style="font-size:8.5px;color:#475569;text-transform:uppercase;">${esc(k)}</div>
+         <div class="rpt-kpi-val" style="font-size:12.5px;font-weight:bold;color:${valColor};">${esc(v)}</div>
+       </td>`;
+    }).join('');
+
+    const headHtml = `<tr>${doc.columns.map((c) =>
+      `<th style="background-color:#1E3A8A;color:#FFFFFF;padding:6px 7px;border:1px solid #1E3A8A;font-size:9px;text-align:${c.align || 'left'};white-space:nowrap;">${esc(c.label)}</th>`
+    ).join('')}</tr>`;
+
+    const bodyHtml = doc.rows.length
+      ? doc.rows.map((r, i) => `<tr style="background-color:${i % 2 === 1 ? '#F8FAFC' : '#FFFFFF'};">${doc.columns.map((c, j) => {
+          const val = r[j];
+          const text = c.type === 'money' ? (forExcel ? Number(val || 0) : rupiah(val)) : esc(val ?? '-');
+          const nw = c.nowrap || c.type === 'money' ? 'white-space:nowrap;' : '';
+          const cls = c.nowrap || c.type === 'money' ? 'nowrap' : '';
+          return `<td class="${cls}" style="padding:5.5px 7px;border:1px solid #CBD5E1;font-size:9px;text-align:${c.align || 'left'};${nw}${c.type === 'money' ? 'mso-number-format:\\"#,##0\\";' : ''}">${text}</td>`;
+        }).join('')}</tr>`).join('')
+      : `<tr><td colspan="${colCount}" style="padding:14px;text-align:center;border:1px solid #CBD5E1;color:#64748B;">Tidak ada data pada filter yang dipilih.</td></tr>`;
+
+    const totalHtml = doc.totals ? `<tr class="rpt-total" style="background-color:#EFF6FF;font-weight:bold;">${doc.columns.map((c, j) => {
+      const val = doc.totals[j];
+      if (val === undefined || val === null) return `<td style="padding:6px 7px;border:1px solid #94A3B8;background-color:#EFF6FF;"></td>`;
+      const text = c.type === 'money' ? (forExcel ? Number(val || 0) : rupiah(val)) : esc(val);
+      return `<td class="nowrap" style="padding:6px 7px;border:1px solid #94A3B8;background-color:#EFF6FF;font-size:9px;white-space:nowrap;text-align:${c.align || 'left'};${c.type === 'money' ? 'mso-number-format:\\"#,##0\\";' : ''}">${text}</td>`;
+    }).join('')}</tr>` : '';
+
+    return `
+      <div style="font-family:Arial,Helvetica,sans-serif;color:#0F172A;">
+        <div class="rpt-header" style="border-bottom:3px solid #1E3A8A;padding-bottom:8px;margin-bottom:10px;">
+          <table style="width:100%;border-collapse:collapse;">
+            <tr>
+              ${!forExcel ? `<td class="rpt-logo-cell" style="width:62px;vertical-align:middle;padding-right:10px;"><img src="${logoUrl}" class="rpt-logo" width="54" height="54" style="border-radius:50%;object-fit:cover;border:1.5px solid #D4AF37;" alt="TEC"/></td>` : ''}
+              <td class="rpt-brand-cell" style="vertical-align:middle;">
+                <div class="rpt-company" style="font-size:16px;font-weight:bold;color:#1E3A8A;">${esc(CFG.companyName)}</div>
+                <div class="rpt-tagline" style="font-size:9.5px;color:#475569;">日本語学校 · Sistem Internal Laporan Keuangan & Pembayaran Siswa</div>
+              </td>
+              <td class="rpt-title-cell" style="text-align:right;vertical-align:middle;">
+                <div class="rpt-title" style="font-size:12px;font-weight:bold;color:#0F172A;">${esc(doc.title)}</div>
+                <div class="rpt-meta" style="font-size:9px;color:#475569;">Dicetak: ${esc(fmtDateTime(new Date().toISOString()))} · Oleh: ${esc(session?.user?.name || '-')}</div>
+              </td>
+            </tr>
+          </table>
+        </div>
+
+        <div class="rpt-filter" style="font-size:9.5px;color:#334155;background:#F1F5F9;padding:5px 9px;border-left:3px solid #1E3A8A;margin-bottom:10px;">
+          <strong>Filter Aktif:</strong> ${esc(doc.subtitle)}
+        </div>
+
+        ${summaryCells ? `<table class="rpt-kpi" style="width:100%;border-collapse:collapse;margin-bottom:8px;"><tr>${summaryCells}</tr></table>` : ''}
+        ${doc.note ? `<div class="rpt-note" style="font-size:8.5px;color:#64748B;font-style:italic;margin-bottom:6px;">* ${esc(doc.note)}</div>` : ''}
+
+        <table class="rpt-table" style="width:100%;border-collapse:collapse;">
+          <thead>${headHtml}</thead>
+          <tbody>${bodyHtml}${totalHtml}</tbody>
+        </table>
+
+        <table class="rpt-sign" style="width:100%;margin-top:22px;border-collapse:collapse;">
+          <tr>
+            <td style="width:50%;text-align:center;font-size:9.5px;">
+              Disiapkan oleh,<br/><strong>Admin / Bendahara LPK</strong>
+              <div class="rpt-sign-line" style="width:180px;border-bottom:1px solid #0F172A;margin:44px auto 4px;"></div>
+              <span style="font-size:9px;color:#475569;">Tanggal: ${esc(fmtDate(new Date().toISOString()))}</span>
+            </td>
+            <td style="width:50%;text-align:center;font-size:9.5px;">
+              Diperiksa & Disetujui oleh,<br/><strong>Sachou (Direktur LPK)</strong>
+              <div class="rpt-sign-line" style="width:180px;border-bottom:1px solid #0F172A;margin:44px auto 4px;"></div>
+              <span style="font-size:9px;color:#475569;">${esc(CFG.companyName)}</span>
+            </td>
+          </tr>
+        </table>
+      </div>
+    `;
+  }
+
+  function downloadExcelReport(filename, doc) {
+    const html = `<!DOCTYPE html><html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><head><meta charset="UTF-8"><style>table{border-collapse:collapse;}</style></head><body>${buildReportDocumentHtml(doc, true)}</body></html>`;
+    const blob = new Blob(['\uFEFF' + html], { type: 'application/vnd.ms-excel;charset=utf-8;' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename.endsWith('.xls') ? filename : `${filename}.xls`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    toast(`Laporan Excel (${a.download}) berhasil diunduh.`, 'success');
+  }
+
+  function printPdfReport(doc) {
+    const root = document.getElementById('print-root');
+    root.innerHTML = buildReportDocumentHtml(doc, false);
+    window.print();
+  }
+
+  function printReceipt(payment) {
+    const st = getStudent(payment.student_id);
+    const inv = db.invoices.find((i) => i.id === payment.invoice_id);
+    const cls = getClass(st?.class_id);
+    const qrUrl = window.LPK_QR.toDataUrl(payment.verification_code || payment.order_id, 130);
+    const root = document.getElementById('print-root');
+    root.innerHTML = `
+      <div style="border:2px solid #1E3A8A;padding:18px;border-radius:8px;font-family:Arial,sans-serif;color:#0F172A;">
+        <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid #1E3A8A;padding-bottom:10px;margin-bottom:12px;">
+          <div style="display:flex;align-items:center;gap:10px;">
+            <img src="${esc(CFG.logoPath)}" width="48" height="48" style="border-radius:50%;object-fit:cover;border:1.5px solid #D4AF37;" alt="TEC"/>
+            <div>
+              <div style="font-size:16px;font-weight:bold;color:#1E3A8A;">KUITANSI PEMBAYARAN RESMI</div>
+              <div style="font-size:11px;color:#475569;">${esc(CFG.companyName)} · 日本語学校</div>
+            </div>
+          </div>
+          <div style="text-align:right;">
+            <div style="font-weight:bold;">${esc(payment.receipt_number || payment.payment_number)}</div>
+            <div style="font-size:11px;font-weight:bold;color:${payment.status === 'cancelled' ? '#B91C1C' : '#047857'};">${payment.status === 'cancelled' ? 'VOID / DIBATALKAN' : 'TERVERIFIKASI'}</div>
+          </div>
+        </div>
+        <table class="print-table">
+          <tr><td style="width:32%;font-weight:bold;">Diterima Dari</td><td>${esc(st?.full_name)} (${esc(st?.nis)}) — ${esc(cls?.name)} / ${esc(st?.entry_year)}</td></tr>
+          <tr><td style="font-weight:bold;">Untuk Pembayaran</td><td>${esc(inv?.stage_label)} (${esc(inv?.invoice_number)})</td></tr>
+          <tr><td style="font-weight:bold;">Metode & Referensi</td><td>${esc(payment.method.toUpperCase())} (${esc(payment.reference_number || payment.order_id)})</td></tr>
+          <tr><td style="font-weight:bold;">Tanggal Terverifikasi</td><td>${esc(fmtDateTime(payment.paid_at))}</td></tr>
+          <tr><td style="font-weight:bold;">Input / Disetujui Oleh</td><td>${esc(payment.input_by || '-')} / ${esc(payment.verified_by || '-')}</td></tr>
+          <tr><td style="font-weight:bold;background:#EFF6FF;">Nominal Diterima</td><td style="font-weight:bold;font-size:14px;background:#EFF6FF;">${esc(rupiah(payment.gross_amount))}</td></tr>
+          <tr><td style="font-weight:bold;">Sisa Tagihan Saat Ini</td><td>${esc(rupiah(inv ? remaining(inv) : 0))}</td></tr>
+        </table>
+        <div style="margin-top:14px;display:flex;justify-content:space-between;align-items:center;">
+          <div style="font-size:10px;color:#475569;">Dokumen ini diterbitkan sistem internal LPK.<br/>Kode verifikasi: ${esc(payment.verification_code || payment.order_id)}</div>
+          <img src="${qrUrl}" width="88" height="88" alt="QR"/>
+        </div>
+      </div>
+    `;
+    window.print();
+  }
+
+  // ===================== INSTALL MODAL =====================
+  function showInstallHelp() {
+    if (deferredInstallPrompt) {
+      deferredInstallPrompt.prompt();
+      deferredInstallPrompt.userChoice.then((choice) => {
+        if (choice.outcome === 'accepted') toast('Aplikasi berhasil dipasang ke Layar Utama!', 'success');
+        deferredInstallPrompt = null;
+      });
+      return;
+    }
+    const isIos = /iPad|iPhone|iPod/.test(navigator.userAgent);
+    openModal(`
+      <div class="modal-header"><h3>Pasang ke Layar Utama (PWA)</h3><button class="btn btn-sm btn-outline" data-close>Tutup</button></div>
+      ${isIos ? `
+        <ol style="font-size:13px;line-height:1.65;padding-left:18px;">
+          <li>Ketuk ikon <strong>Bagikan (Share)</strong> di Safari.</li>
+          <li>Pilih <strong>"Tambahkan ke Layar Utama"</strong>.</li>
+          <li>Ketuk <strong>Tambah</strong>.</li>
+        </ol>
+      ` : `
+        <ol style="font-size:13px;line-height:1.65;padding-left:18px;">
+          <li>Ketuk menu <strong>⋮ (titik tiga)</strong> di kanan atas Chrome/Edge.</li>
+          <li>Pilih <strong>"Tambahkan ke layar utama"</strong> / <strong>"Instal aplikasi"</strong>.</li>
+          <li>Konfirmasi <strong>Instal</strong>.</li>
+        </ol>
+      `}
+      <p class="item-meta">Aktif otomatis saat diakses via <strong>HTTPS</strong> atau <strong>localhost</strong>.</p>
+    `, (el) => el.querySelector('[data-close]').onclick = closeModal);
+  }
+
+  // ===================== PRODUCTION LOGIN =====================
+  function renderLogin() {
+    const app = document.getElementById('app');
+    app.innerHTML = `
+      <div class="login-wrap">
+        <div class="login-box">
+          <img class="brand-logo" src="${esc(CFG.logoPath)}" alt="${esc(CFG.companyName)}" style="border-radius:50%;object-fit:cover;border:2px solid #D4AF37;"/>
+          <h1 style="text-align:center;margin:0;font-size:19.5px;font-weight:800;color:#1E3A8A;">${esc(CFG.companyName)}</h1>
+          <p style="text-align:center;margin:4px 0 18px;font-size:13px;color:#64748B;">Sistem Internal Laporan Keuangan & Pembayaran Siswa</p>
+
+          <div class="install-banner">
+            <div>
+              <strong>Pasang ke Layar Utama</strong>
+              <p>Akses cepat seperti aplikasi di HP & laptop</p>
+            </div>
+            <button class="btn btn-sm btn-success" id="btn-install-login">Pasang</button>
+          </div>
+
+          <div class="card">
+            <form id="login-form" autocomplete="on">
+              <div class="field">
+                <label>Email</label>
+                <input id="login-user" type="email" required placeholder="nama@tokyoeducation.id" autocomplete="username"/>
+              </div>
+              <div class="field">
+                <label>Password</label>
+                <input id="login-pass" type="password" required placeholder="Masukkan password" autocomplete="current-password"/>
+              </div>
+              <button class="btn btn-primary btn-block" id="btn-login-submit" type="submit">MASUK</button>
+            </form>
+            <div style="margin-top:12px;text-align:center;">
+              <a href="#" id="btn-forgot-pass" style="font-size:12.5px;color:#1E3A8A;font-weight:700;text-decoration:none;">Lupa password?</a>
+            </div>
+          </div>
+
+          <p style="text-align:center;font-size:11.5px;color:#64748B;">
+            🔒 Akses terbatas hanya untuk <strong>Sachou</strong> & <strong>Admin / Bendahara</strong> resmi.
+          </p>
+        </div>
+      </div>
+    `;
+
+    document.getElementById('btn-install-login').onclick = showInstallHelp;
+    document.getElementById('btn-forgot-pass').onclick = (e) => {
+      e.preventDefault();
+      showForgotPasswordModal();
+    };
+    document.getElementById('login-form').onsubmit = async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById('btn-login-submit');
+      btn.disabled = true;
+      await doLogin(document.getElementById('login-user').value.trim().toLowerCase(), document.getElementById('login-pass').value);
+      btn.disabled = false;
+    };
+  }
+
+  async function doLogin(login, pass) {
+    const user = db.users.find((u) => ((u.email || '').toLowerCase() === login || u.phone === login) && ['sachou', 'admin'].includes(u.role));
+    if (!user) {
+      toast('Email atau password salah.', 'error');
+      return;
+    }
+    const passHash = await sha256Hex(pass);
+    if (passHash !== user.password_hash) {
+      toast('Email atau password salah.', 'error');
+      return;
+    }
+    saveSession({ user: { id: user.id, name: user.name, email: user.email, role: user.role } });
+    addAudit('auth.login', user.email, `Login berhasil (${user.role})`);
+    saveState();
+    ui.tab = 'home';
+    ui.studentDetailId = null;
+    render();
+  }
+
+  function showForgotPasswordModal() {
+    openModal(`
+      <div class="modal-header">
+        <h3>Pemulihan / Reset Password</h3>
+        <button class="btn btn-sm btn-outline" data-close>Tutup</button>
+      </div>
+      <div class="card" style="background:#F8FAFC;margin-bottom:12px;padding:10px 12px;">
+        <div class="item-meta" style="color:#334155;">
+          <strong>Admin / Bendahara:</strong> Demi keamanan, reset password Admin dilakukan oleh <strong>Sachou</strong> melalui menu <em>Akun → Reset Password Admin</em>.<br/><br/>
+          <strong>Sachou:</strong> Masukkan email & <strong>PIN Pemulihan 6 digit</strong> untuk mengatur password baru.
+        </div>
+      </div>
+      <form id="fp-form">
+        <div class="field"><label>Email Sachou</label><input id="fp-email" type="email" required placeholder="nama@tokyoeducation.id"/></div>
+        <div class="field"><label>PIN Pemulihan (6 digit)</label><input id="fp-pin" type="password" inputmode="numeric" required maxlength="6" placeholder="••••••"/></div>
+        <div class="field"><label>Password Baru (min. 8 karakter)</label><input id="fp-new" type="password" required minlength="8"/></div>
+        <div class="field"><label>Ulangi Password Baru</label><input id="fp-confirm" type="password" required minlength="8"/></div>
+        <button class="btn btn-primary btn-block" type="submit">Reset Password</button>
+      </form>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      el.querySelector('#fp-form').onsubmit = async (e) => {
+        e.preventDefault();
+        const email = el.querySelector('#fp-email').value.trim().toLowerCase();
+        const pin = el.querySelector('#fp-pin').value.trim();
+        const np = el.querySelector('#fp-new').value;
+        const cf = el.querySelector('#fp-confirm').value;
+        if (np !== cf) { toast('Konfirmasi password tidak cocok.', 'error'); return; }
+        const sachou = db.users.find((u) => u.role === 'sachou' && (u.email || '').toLowerCase() === email);
+        if (!sachou) { toast('Email atau PIN pemulihan tidak valid.', 'error'); return; }
+        const pinHash = await sha256Hex(pin);
+        if (pinHash !== sachou.recovery_pin_hash) { toast('Email atau PIN pemulihan tidak valid.', 'error'); return; }
+        sachou.password_hash = await sha256Hex(np);
+        addAudit('auth.password_recovered', sachou.email, 'Reset password Sachou via PIN pemulihan');
+        saveState();
+        closeModal();
+        toast('Password Sachou berhasil direset. Silakan login.', 'success');
+      };
+    });
+  }
+
+  function showAccountSettingsModal() {
+    const me = db.users.find((u) => u.id === session.user.id);
+    const adminUser = db.users.find((u) => u.role === 'admin');
+    openModal(`
+      <div class="modal-header">
+        <h3>Pengaturan Akun & Keamanan</h3>
+        <button class="btn btn-sm btn-outline" data-close>Tutup</button>
+      </div>
+
+      <form id="chg-pass-form">
+        <div style="font-weight:700;font-size:13.5px;margin-bottom:8px;">Ganti Password Saya (${esc(me?.email || '')})</div>
+        <div class="field"><label>Password Lama</label><input id="cp-old" type="password" required/></div>
+        <div class="form-grid">
+          <div class="field"><label>Password Baru (min. 8)</label><input id="cp-new" type="password" required minlength="8"/></div>
+          <div class="field"><label>Konfirmasi</label><input id="cp-cf" type="password" required minlength="8"/></div>
+        </div>
+        <button class="btn btn-primary btn-block" type="submit">Simpan Password Baru</button>
+      </form>
+
+      ${isSachou() && adminUser ? `
+        <div style="margin-top:16px;padding-top:14px;border-top:1px solid #E2E8F0;">
+          <form id="rst-admin-form">
+            <div style="font-weight:700;font-size:13.5px;margin-bottom:6px;">Reset Password Admin (${esc(adminUser.email)})</div>
+            <div class="field"><label>Password Baru Admin (min. 8 karakter)</label><input id="ra-new" type="password" required minlength="8"/></div>
+            <button class="btn btn-outline-danger btn-block btn-sm" type="submit">Reset Password Admin</button>
+          </form>
+        </div>
+      ` : ''}
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      el.querySelector('#chg-pass-form').onsubmit = async (e) => {
+        e.preventDefault();
+        const oldHash = await sha256Hex(el.querySelector('#cp-old').value);
+        const np = el.querySelector('#cp-new').value;
+        const cf = el.querySelector('#cp-cf').value;
+        if (oldHash !== me.password_hash) { toast('Password lama tidak sesuai.', 'error'); return; }
+        if (np !== cf) { toast('Konfirmasi password tidak cocok.', 'error'); return; }
+        me.password_hash = await sha256Hex(np);
+        addAudit('auth.password_changed', me.email, 'Pengguna mengganti password sendiri');
+        saveState();
+        closeModal();
+        toast('Password Anda berhasil diperbarui!', 'success');
+      };
+      const raForm = el.querySelector('#rst-admin-form');
+      if (raForm) {
+        raForm.onsubmit = async (e) => {
+          e.preventDefault();
+          adminUser.password_hash = await sha256Hex(el.querySelector('#ra-new').value);
+          addAudit('auth.admin_password_reset', adminUser.email, 'Password Admin direset oleh Sachou');
+          saveState();
+          closeModal();
+          toast('Password Admin berhasil direset oleh Sachou!', 'success');
+        };
+      }
+    });
+  }
+
+  // ===================== DASHBOARD =====================
+  function varianceCardHtml(mv, withBtn = false) {
+    const isMinus = mv.variance < 0;
+    const pct = Math.min(100, Math.max(0, mv.pct));
+    return `
+      <div class="card">
+        <div class="item-head">
+          <span class="item-title">Target vs Realisasi (${esc(ui.month)})</span>
+          <strong class="${isMinus ? 'text-danger' : 'text-success'}">${pct.toFixed(1)}%</strong>
+        </div>
+        <div class="kv-row"><span>Target Jatuh Tempo</span><strong>${rupiah(mv.target)}</strong></div>
+        <div class="kv-row"><span>Realisasi Terbayar</span><strong>${rupiah(mv.realized)}</strong></div>
+        <div class="kv-row"><span>${isMinus ? 'Selisih / Minus Bulan Ini' : 'Selisih Bulan Ini'}</span><strong class="${isMinus ? 'text-danger' : 'text-success'}">${signedRupiah(mv.variance)}</strong></div>
+        <div style="border-top:1px solid #E2E8F0;margin:6px 0;"></div>
+        <div class="kv-row"><span>Arus Kas Masuk Bersih (Net)</span><strong>${rupiah(mv.cashNet)}</strong></div>
+        <div class="kv-row"><span>Biaya MDR / VA Midtrans</span><strong class="text-muted">${rupiah(mv.feeTotal)}</strong></div>
+        <div class="progress-track">
+          <div class="progress-fill" style="width:${pct}%;background:${isMinus ? '#EF4444' : '#10B981'}"></div>
+        </div>
+        ${withBtn ? `<button class="btn btn-outline-danger btn-block btn-sm" id="btn-see-minus">Lihat ${mv.shortfall.length} Tagihan Penyumbang Minus →</button>` : ''}
+      </div>
+    `;
+  }
+
+  function shiftMonth(month, delta) {
+    const [y, m] = month.split('-').map(Number);
+    const d = new Date(y, m - 1 + delta, 1);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  }
+
+  function monthLabel(month) {
+    const [y, m] = month.split('-').map(Number);
+    return new Date(y, m - 1, 1).toLocaleDateString('id-ID', { month: 'long', year: 'numeric' });
+  }
+
+  function renderHome(container) {
+    const mv = calcMonthlyVariance(ui.month);
+    const today = new Date().toISOString().slice(0, 10);
+    const paidToday = db.payments.filter((p) => p.status === 'paid' && (p.paid_at || '').startsWith(today));
+    const todayNet = paidToday.reduce((a, p) => a + p.net_amount, 0);
+    const pendingManual = db.payments.filter((p) => p.method === 'manual_transfer' && p.status === 'pending').length;
+    const overdueCount = db.invoices.filter((i) => ['terlambat', 'sebagian'].includes(i.status)).length;
+    const jobCount = db.students.filter((s) => s.status === 'dapat_job').length;
+    const integrity = verifyAuditChain();
+
+    container.innerHTML = `
+      <div class="card">
+        <div class="month-bar">
+          <button class="btn btn-sm btn-outline" id="m-prev">‹ Bulan Sebelumnya</button>
+          <strong>${esc(monthLabel(ui.month))}</strong>
+          <button class="btn btn-sm btn-outline" id="m-next">Bulan Berikutnya ›</button>
+        </div>
+      </div>
+
+      <div class="kpi-grid-4">
+        <div class="card kpi-card-accent">
+          <div class="kpi-label">Pemasukan Hari Ini (Net)</div>
+          <div class="kpi-value text-primary">${rupiah(todayNet)}</div>
+          <div class="kpi-sub">${paidToday.length} transaksi lunas</div>
+        </div>
+        <div class="card kpi-card-accent green">
+          <div class="kpi-label">Cash-In Bulan Ini (Net)</div>
+          <div class="kpi-value text-success">${rupiah(mv.cashNet)}</div>
+          <div class="kpi-sub">Fee MDR/VA: ${rupiah(mv.feeTotal)}</div>
+        </div>
+        <div class="card kpi-card-accent red">
+          <div class="kpi-label">Selisih / Minus Bulan Ini</div>
+          <div class="kpi-value ${mv.variance < 0 ? 'text-danger' : 'text-success'}">${signedRupiah(mv.variance)}</div>
+          <div class="kpi-sub">${mv.shortfall.length} tagihan kurang bayar</div>
+        </div>
+        <div class="card kpi-card-accent amber">
+          <div class="kpi-label">Total Siswa / Dapat Job</div>
+          <div class="kpi-value">${db.students.length} <span style="font-size:13px;color:#059669;">(${jobCount} job)</span></div>
+          <div class="kpi-sub">${overdueCount} tagihan terlambat/sebagian</div>
+        </div>
+      </div>
+
+      ${varianceCardHtml(mv, true)}
+
+      ${pendingManual > 0 ? `
+        <div class="card card-alert" id="card-pending">
+          <div class="item-head">
+            <strong>⏳ ${pendingManual} Bukti Transfer Menunggu Persetujuan Sachou</strong>
+            <span class="badge b-pending">${isSachou() ? 'Approve Sekarang →' : 'Lihat Status →'}</span>
+          </div>
+          <div class="item-meta">Transfer manual yang diinput Admin baru sah menjadi lunas setelah dicek & disetujui Sachou.</div>
+        </div>
+      ` : ''}
+
+      <div class="card">
+        <div class="item-head" style="margin-bottom:8px;">
+          <strong class="item-title">Aksi Cepat Tim Keuangan</strong>
+          <span class="badge ${integrity.valid ? 'b-lunas' : 'b-terlambat'}">${integrity.valid ? '✓ Audit Hash Valid' : '⚠ Hash Rusak'}</span>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-sm btn-primary" id="qa-input-manual">+ Input Transfer Manual</button>
+          <button class="btn btn-sm btn-outline-primary" id="qa-import">📥 Import Data Siswa</button>
+          <button class="btn btn-sm btn-outline-primary" id="qa-reports">📑 Buka Laporan PDF / Excel</button>
+          <button class="btn btn-sm btn-outline" id="qa-students">👥 Kelola Data Siswa</button>
+        </div>
+      </div>
+    `;
+
+    container.querySelector('#m-prev').onclick = () => { ui.month = shiftMonth(ui.month, -1); render(); };
+    container.querySelector('#m-next').onclick = () => { ui.month = shiftMonth(ui.month, 1); render(); };
+    container.querySelector('#btn-see-minus').onclick = () => { ui.tab = 'reports'; ui.reportTab = 'monthly-variance'; render(); };
+    container.querySelector('#qa-input-manual').onclick = () => showManualInputModal(null);
+    container.querySelector('#qa-import').onclick = showImportStudentsModal;
+    container.querySelector('#qa-reports').onclick = () => { ui.tab = 'reports'; render(); };
+    container.querySelector('#qa-students').onclick = () => { ui.tab = 'students'; render(); };
+    const pc = container.querySelector('#card-pending');
+    if (pc) pc.onclick = () => { ui.tab = 'verify'; render(); };
+  }
+
+  // ===================== INPUT TRANSFER MANUAL (TANPA AKUN SISWA) =====================
+  function showManualInputModal(preselectedInvoiceId = null) {
+    const unpaidInvoices = db.invoices.filter((i) => i.status !== 'lunas' && i.status !== 'batal');
+    if (!unpaidInvoices.length) {
+      toast('Semua tagihan siswa sudah lunas.', 'info');
+      return;
+    }
+
+    openModal(`
+      <div class="modal-header">
+        <h3>Input Transfer Manual Siswa</h3>
+        <button class="btn btn-sm btn-outline" data-close>Tutup</button>
+      </div>
+      <div class="card" style="background:#EFF6FF;border-color:#BFDBFE;margin-bottom:12px;padding:10px 12px;">
+        <div style="font-size:12px;color:#1E3A8A;">
+          <strong>Alur Tanpa Akun Siswa:</strong> Siswa mengirim struk transfer ke WhatsApp admin → Admin menginput data & mengunggah bukti di sini → Status menjadi <strong>Menunggu Sachou</strong> → Baru lunas setelah disetujui <strong>Sachou</strong>.
+        </div>
+      </div>
+      <form id="man-in-form">
+        <div class="field">
+          <label>Pilih Tagihan Siswa *</label>
+          <select id="mi-inv" required>
+            ${unpaidInvoices.map((inv) => {
+              const st = getStudent(inv.student_id);
+              return `<option value="${inv.id}" ${Number(preselectedInvoiceId) === inv.id ? 'selected' : ''}>${esc(st?.full_name)} (${esc(st?.nis)}) — ${esc(inv.stage_label)} [Sisa ${rupiah(remaining(inv))}]</option>`;
+            }).join('')}
+          </select>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label>Nominal Transfer (Rp) *</label>
+            <input id="mi-amt" type="number" min="1000" required/>
+          </div>
+          <div class="field">
+            <label>Tanggal Transfer *</label>
+            <input id="mi-date" type="date" value="${new Date().toISOString().slice(0, 10)}" required/>
+          </div>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label>Bank / E-Wallet Pengirim *</label>
+            <select id="mi-bank">
+              <option value="DANA">DANA</option>
+              <option value="SeaBank" selected>SeaBank</option>
+              <option value="BCA">BCA</option>
+              <option value="BRI">BRI</option>
+              <option value="BNI">BNI</option>
+              <option value="Mandiri">Mandiri</option>
+              <option value="Lainnya">Lainnya</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>No. Referensi Unik (Anti Duplikat) *</label>
+            <input id="mi-ref" required placeholder="cth: SB20261215009911"/>
+          </div>
+        </div>
+        <div class="field">
+          <label>Nama Pemilik Rekening Pengirim *</label>
+          <input id="mi-sname" required placeholder="Sesuai yang tertulis di struk"/>
+        </div>
+        <div class="field">
+          <label>Rekening Tujuan PT *</label>
+          <select id="mi-dest">${db.bankAccounts.map((b) => `<option value="${b.id}">${esc(b.bank_name)} - ${esc(b.account_number)} (${esc(b.account_holder_name)})</option>`).join('')}</select>
+        </div>
+        <div class="field">
+          <label>Unggah Foto / PDF Bukti Transfer *</label>
+          <input id="mi-file" type="file" accept=".jpg,.jpeg,.png,.pdf"/>
+          <small>Wajib disimpan untuk diverifikasi Sachou. (Kosongkan di demo bila ingin pakai contoh struk.)</small>
+        </div>
+        <button class="btn btn-primary btn-block" type="submit">Simpan & Ajukan Persetujuan Sachou</button>
+      </form>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      const invSel = el.querySelector('#mi-inv');
+      const amtInput = el.querySelector('#mi-amt');
+      const fillAmt = () => {
+        const inv = db.invoices.find((i) => i.id === Number(invSel.value));
+        if (inv) amtInput.value = remaining(inv);
+      };
+      invSel.onchange = fillAmt;
+      fillAmt();
+
+      el.querySelector('#man-in-form').onsubmit = (e) => {
+        e.preventDefault();
+        const inv = db.invoices.find((i) => i.id === Number(invSel.value));
+        const amt = Number(amtInput.value || 0);
+        const ref = el.querySelector('#mi-ref').value.trim();
+
+        if (!inv || amt <= 0 || amt > remaining(inv)) {
+          toast(`Nominal harus antara Rp1.000 dan sisa tagihan ${rupiah(inv ? remaining(inv) : 0)}.`, 'error');
+          return;
+        }
+        // Proteksi anti input ganda berdasarkan nomor referensi
+        if (db.payments.some((p) => p.reference_number && p.reference_number.toLowerCase() === ref.toLowerCase() && p.status !== 'rejected')) {
+          toast(`Nomor referensi "${ref}" sudah pernah tercatat! Penginputan ganda diblokir.`, 'error');
+          return;
+        }
+
+        const f = el.querySelector('#mi-file')?.files?.[0];
+        const finalize = (dataUrl) => {
+          const pid = nextId(db.payments);
+          const p = {
+            id: pid,
+            payment_number: `PAY-2026-${String(pid).padStart(6, '0')}`,
+            order_id: `LPK-INV${inv.id}-${Date.now().toString().slice(-6)}`,
+            invoice_id: inv.id,
+            student_id: inv.student_id,
+            method: 'manual_transfer',
+            channel: `${el.querySelector('#mi-bank').value.toLowerCase()}_manual`,
+            gross_amount: amt,
+            gateway_fee: 0,
+            net_amount: amt,
+            status: 'pending',
+            paid_at: null,
+            transfer_date: el.querySelector('#mi-date').value,
+            sender_bank_or_wallet: el.querySelector('#mi-bank').value,
+            sender_account_name: el.querySelector('#mi-sname').value.trim(),
+            reference_number: ref,
+            proof_label: f ? f.name : 'bukti-transfer-contoh.svg',
+            proof_data_url: dataUrl || window.LPK_SAMPLE_PROOF_DATA_URL,
+            input_by: session.user.name,
+            verified_by: null,
+          };
+          db.payments.push(p);
+          syncInvoice(inv);
+          addAudit('payment.manual_submitted', p.payment_number, `Input manual ${p.sender_bank_or_wallet} ${rupiah(amt)} (Ref: ${ref}) — menunggu approval Sachou`);
+          saveState();
+          closeModal();
+          toast('Transfer manual berhasil disimpan & menunggu persetujuan Sachou!', 'success');
+          ui.tab = 'verify';
+          render();
+        };
+
+        if (f && f.size <= 2 * 1024 * 1024) {
+          const reader = new FileReader();
+          reader.onload = () => finalize(reader.result);
+          reader.onerror = () => finalize(null);
+          reader.readAsDataURL(f);
+        } else {
+          finalize(null);
+        }
+      };
+    });
+  }
+
+  // ===================== PROOF VIEWER & APPROVAL =====================
+  function getProofSrc(p) {
+    if (p.proof_data_url) return p.proof_data_url;
+    if (p.proof_label && p.proof_label.includes('rizky') && window.LPK_SAMPLE_PROOF_DATA_URL) return window.LPK_SAMPLE_PROOF_DATA_URL;
+    return null;
+  }
+
+  function showProofModal(p, allowActions = true) {
+    const st = getStudent(p.student_id);
+    const inv = db.invoices.find((i) => i.id === p.invoice_id);
+    const src = getProofSrc(p);
+    const isPdf = (src || '').startsWith('data:application/pdf') || /\.pdf$/i.test(p.proof_label || '');
+
+    openModal(`
+      <div class="modal-header">
+        <h3>Bukti Transfer Manual</h3>
+        <button class="btn btn-sm btn-outline" data-close>Tutup</button>
+      </div>
+      <div class="proof-meta">
+        <div class="kv-row"><span>Siswa</span><strong>${esc(st?.full_name || '-')} (${esc(st?.nis || '-')})</strong></div>
+        <div class="kv-row"><span>Tagihan</span><strong>${esc(inv?.stage_label || '-')}</strong></div>
+        <div class="kv-row"><span>Nominal</span><strong class="text-primary">${rupiah(p.gross_amount)}</strong></div>
+        <div class="kv-row"><span>No. Referensi</span><code>${esc(p.reference_number || '-')}</code></div>
+        <div class="kv-row"><span>Pengirim</span><strong>${esc(p.sender_bank_or_wallet || '-')} a.n. ${esc(p.sender_account_name || '-')}</strong></div>
+        <div class="kv-row"><span>Diinput Oleh</span><strong>${esc(p.input_by || '-')}</strong></div>
+        <div class="kv-row"><span>Disetujui Oleh</span><strong>${esc(p.verified_by || 'Menunggu Sachou')}</strong></div>
+      </div>
+
+      <div class="proof-viewer">
+        ${src
+          ? (isPdf
+              ? `<div class="empty"><p style="color:#fff;">File berupa dokumen PDF.</p><a class="btn btn-sm btn-primary" href="${src}" download="${esc(p.proof_label || 'bukti.pdf')}">⬇ Unduh PDF Bukti</a></div>`
+              : `<img src="${src}" alt="Bukti transfer" class="proof-img"/>`)
+          : `<div class="empty" style="color:#CBD5E1;">File bukti tidak tersedia di mode demo ini.</div>`
+        }
+      </div>
+
+      <div class="btn-row" style="margin-top:12px;justify-content:space-between;">
+        ${src ? `<a class="btn btn-sm btn-outline" href="${src}" download="${esc(p.proof_label || 'bukti-transfer')}">⬇ Unduh File</a>` : '<span></span>'}
+        ${allowActions && p.status === 'pending'
+          ? (isSachou()
+              ? `<div class="btn-row">
+                   <button class="btn btn-sm btn-outline-danger" id="pm-reject">Tolak</button>
+                   <button class="btn btn-sm btn-success" id="pm-verify">✓ Setujui (Sachou)</button>
+                 </div>`
+              : `<span class="badge b-menunggu">🔒 Approval hanya oleh Sachou</span>`)
+          : ''}
+      </div>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      const vBtn = el.querySelector('#pm-verify');
+      const rBtn = el.querySelector('#pm-reject');
+      if (vBtn) vBtn.onclick = () => { closeModal(); approveManualPayment(p); };
+      if (rBtn) rBtn.onclick = () => { closeModal(); openRejectPaymentModal(p); };
+    });
+  }
+
+  function approveManualPayment(p) {
+    if (!requireSachou('Approve Transfer Manual')) return;
+    p.status = 'paid';
+    p.paid_at = new Date().toISOString();
+    p.verified_by = session.user.name;
+    p.receipt_number = `KWT/LPK/2026/12/${String(p.id).padStart(5, '0')}`;
+    p.verification_code = uuid();
+    const inv = db.invoices.find((i) => i.id === p.invoice_id);
+    syncInvoice(inv);
+    addAudit('payment.verified_by_sachou', p.payment_number, `Disetujui Sachou ${rupiah(p.gross_amount)} (Ref: ${p.reference_number || '-'})`);
+    saveState();
+    toast('Transfer disetujui Sachou & kuitansi resmi terbit!', 'success');
+    render();
+  }
+
+  function openRejectPaymentModal(p) {
+    if (!requireSachou('Tolak Bukti Transfer')) return;
+    openModal(`
+      <div class="modal-header"><h3>Tolak Bukti Transfer</h3><button class="btn btn-sm btn-outline" data-close>Tutup</button></div>
+      <form id="rej-form">
+        <div class="field"><label>Alasan Penolakan (Wajib)</label><textarea id="rj-r" rows="3" required minlength="5" placeholder="Contoh: Nominal tidak sesuai mutasi bank"></textarea></div>
+        <button class="btn btn-danger btn-block" type="submit">Konfirmasi Tolak</button>
+      </form>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      el.querySelector('#rej-form').onsubmit = (e) => {
+        e.preventDefault();
+        p.status = 'rejected';
+        p.verified_by = `${session.user.name} (Ditolak)`;
+        p.rejection_reason = el.querySelector('#rj-r').value.trim();
+        syncInvoice(db.invoices.find((i) => i.id === p.invoice_id));
+        addAudit('payment.rejected_by_sachou', p.payment_number, p.rejection_reason);
+        saveState();
+        closeModal();
+        toast('Bukti transfer ditolak Sachou.');
+        render();
+      };
+    });
+  }
+
+  function voidPaidPaymentModal(p) {
+    if (!requireSachou('Batalkan / Void Transaksi Lunas')) return;
+    openModal(`
+      <div class="modal-header"><h3>Void / Batalkan Transaksi</h3><button class="btn btn-sm btn-outline" data-close>Tutup</button></div>
+      <p class="item-meta">Transaksi <strong>${esc(p.payment_number)}</strong> (${rupiah(p.gross_amount)}) tidak dihapus dari database, hanya ditandai <strong>VOID</strong> dan saldo tagihan dikembalikan.</p>
+      <form id="void-form">
+        <div class="field"><label>Alasan Void (Wajib)</label><textarea id="vf-r" rows="3" required minlength="5"></textarea></div>
+        <button class="btn btn-danger btn-block" type="submit">Konfirmasi Void Transaksi</button>
+      </form>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      el.querySelector('#void-form').onsubmit = (e) => {
+        e.preventDefault();
+        const reason = el.querySelector('#vf-r').value.trim();
+        p.status = 'cancelled';
+        p.cancelled_reason = reason;
+        syncInvoice(db.invoices.find((i) => i.id === p.invoice_id));
+        addAudit('payment.voided_by_sachou', p.payment_number, reason);
+        saveState();
+        closeModal();
+        toast('Transaksi berhasil di-void & tercatat di Audit Log.');
+        render();
+      };
+    });
+  }
+
+  function renderVerifyManual(container) {
+    const pendingItems = db.payments.filter((p) => p.method === 'manual_transfer' && p.status === 'pending');
+    const historyItems = db.payments.filter((p) => p.method === 'manual_transfer' && p.status !== 'pending').sort((a, b) => b.id - a.id);
+
+    container.innerHTML = `
+      <div class="section-title">
+        <span>Verifikasi Transfer Manual (${pendingItems.length})</span>
+        <button class="btn btn-sm btn-primary" id="btn-new-manual">+ Input Transfer Manual</button>
+      </div>
+
+      ${!isSachou() ? `
+        <div class="card" style="background:#EFF6FF;border-color:#BFDBFE;">
+          <div class="item-meta" style="color:#1E3A8A;">
+            🔒 <strong>Kontrol Anti-Manipulasi:</strong> Anda dapat menginput bukti transfer manual yang masuk lewat WhatsApp. Persetujuan (<em>Approve/Tolak</em>) hanya dapat dilakukan oleh <strong>Sachou</strong>.
+          </div>
+        </div>
+      ` : ''}
+
+      ${pendingItems.length === 0 ? `<div class="card empty">Tidak ada bukti transfer manual yang menunggu persetujuan.</div>` : pendingItems.map((p) => {
+        const st = getStudent(p.student_id);
+        const cls = getClass(st?.class_id);
+        const inv = db.invoices.find((i) => i.id === p.invoice_id);
+        const src = getProofSrc(p);
+        const isImg = src && !src.startsWith('data:application/pdf');
+        return `
+          <div class="card verify-card">
+            <div class="verify-thumb" data-view-proof="${p.id}">
+              ${isImg ? `<img src="${src}" alt="Preview"/>` : `<span style="font-size:24px;">🧾</span>`}
+              <span class="thumb-hint">Lihat</span>
+            </div>
+            <div class="verify-body">
+              <div class="item-head">
+                <div>
+                  <div class="item-title">${esc(st?.full_name)}</div>
+                  <div class="item-meta">${esc(st?.nis)} · ${esc(cls?.name)} (${st?.entry_year})</div>
+                </div>
+                <strong class="text-primary" style="font-size:15.5px;">${rupiah(p.gross_amount)}</strong>
+              </div>
+              <div class="item-meta" style="margin:6px 0 10px;">
+                Tagihan: <strong>${esc(inv?.stage_label)}</strong> · Ref: <code>${esc(p.reference_number || '-')}</code><br/>
+                Pengirim: ${esc(p.sender_bank_or_wallet || '-')} a.n. ${esc(p.sender_account_name || '-')} · Input: ${esc(p.input_by || '-')}
+              </div>
+              <div class="btn-row">
+                <button class="btn btn-sm btn-outline-primary" data-view-proof="${p.id}">👁 Lihat Bukti</button>
+                ${isSachou() ? `
+                  <button class="btn btn-sm btn-success" data-verify="${p.id}">✓ Setujui (Sachou)</button>
+                  <button class="btn btn-sm btn-outline-danger" data-reject="${p.id}">Tolak</button>
+                ` : `<span class="badge b-menunggu">🔒 Menunggu Approval Sachou</span>`}
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('')}
+
+      ${historyItems.length ? `
+        <div class="section-title" style="margin-top:18px;"><span>Riwayat Verifikasi Manual (${historyItems.length})</span></div>
+        ${historyItems.map((p) => {
+          const st = getStudent(p.student_id);
+          return `
+            <div class="card">
+              <div class="item-head">
+                <div>
+                  <div class="item-title">${esc(st?.full_name)} — ${rupiah(p.gross_amount)}</div>
+                  <div class="item-meta">${esc(p.payment_number)} · Input: ${esc(p.input_by || '-')} · Cek: ${esc(p.verified_by || '-')}</div>
+                </div>
+                ${badge(p.status)}
+              </div>
+              <div class="btn-row" style="margin-top:8px;">
+                <button class="btn btn-sm btn-outline" data-view-proof="${p.id}">👁 Lihat Bukti</button>
+                ${p.status === 'paid' ? `<button class="btn btn-sm btn-outline-primary" data-kwt-man="${p.id}">📄 Kuitansi PDF</button>` : ''}
+                ${p.status === 'paid' && isSachou() ? `<button class="btn btn-sm btn-outline-danger" data-void-man="${p.id}">Void (Sachou)</button>` : ''}
+              </div>
+            </div>
+          `;
+        }).join('')}
+      ` : ''}
+    `;
+
+    container.querySelector('#btn-new-manual').onclick = () => showManualInputModal(null);
+    container.querySelectorAll('[data-view-proof]').forEach((b) => { b.onclick = () => showProofModal(db.payments.find((x) => x.id === Number(b.dataset.viewProof)), true); });
+    container.querySelectorAll('[data-verify]').forEach((b) => { b.onclick = () => approveManualPayment(db.payments.find((x) => x.id === Number(b.dataset.verify))); });
+    container.querySelectorAll('[data-reject]').forEach((b) => { b.onclick = () => openRejectPaymentModal(db.payments.find((x) => x.id === Number(b.dataset.reject))); });
+    container.querySelectorAll('[data-kwt-man]').forEach((b) => { b.onclick = () => printReceipt(db.payments.find((x) => x.id === Number(b.dataset.kwtMan))); });
+    container.querySelectorAll('[data-void-man]').forEach((b) => { b.onclick = () => voidPaidPaymentModal(db.payments.find((x) => x.id === Number(b.dataset.voidMan))); });
+  }
+
+  // ===================== STUDENTS LIST & DETAIL =====================
+  function renderStudents(container) {
+    const f = ui.studentFilter;
+    const years = [...new Set(db.classes.map((c) => c.entry_year))].sort((a, b) => b - a);
+    const list = db.students.filter((st) => {
+      if (f.class_id && st.class_id !== Number(f.class_id)) return false;
+      if (f.entry_year && st.entry_year !== Number(f.entry_year)) return false;
+      if (f.search && !`${st.full_name} ${st.nis} ${st.phone || ''}`.toLowerCase().includes(f.search.toLowerCase())) return false;
+      return true;
+    });
+
+    container.innerHTML = `
+      <div class="card">
+        <div class="item-head" style="margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+          <strong style="font-size:15.5px;">Data Siswa (${list.length})</strong>
+          <div class="btn-row">
+            <button class="btn btn-sm btn-outline" id="btn-scan-qr-inline" title="Opsional: jika kartu QR dicetak">📷 Scan QR</button>
+            <button class="btn btn-sm btn-outline-primary" id="btn-import-students">📥 Import CSV / Excel</button>
+            <button class="btn btn-sm btn-primary" id="btn-add-student">+ Tambah Siswa</button>
+          </div>
+        </div>
+        <div class="field"><input id="st-search" placeholder="Cari nama, NIS, atau no. HP..." value="${esc(f.search)}"/></div>
+        <div class="form-grid">
+          <div class="field" style="margin:0;">
+            <select id="st-class"><option value="">Semua Kelas</option>${db.classes.map((c) => `<option value="${c.id}" ${Number(f.class_id) === c.id ? 'selected' : ''}>${esc(c.name)} (${c.entry_year})</option>`).join('')}</select>
+          </div>
+          <div class="field" style="margin:0;">
+            <select id="st-year"><option value="">Semua Tahun</option>${years.map((y) => `<option value="${y}" ${Number(f.entry_year) === y ? 'selected' : ''}>${y}</option>`).join('')}</select>
+          </div>
+        </div>
+      </div>
+
+      ${list.map((st) => {
+        const cls = getClass(st.class_id);
+        const invs = db.invoices.filter((i) => i.student_id === st.id && i.status !== 'batal');
+        const paid = invs.reduce((a, i) => a + i.paid_amount, 0);
+        const rem = invs.reduce((a, i) => a + remaining(i), 0);
+        return `
+          <div class="card" style="cursor:pointer;" data-open-student="${st.id}">
+            <div class="item-head">
+              <div>
+                <div class="item-title">${esc(st.full_name)}</div>
+                <div class="item-meta">${esc(st.nis)} · ${esc(cls?.name || '-')} · Masuk ${st.entry_year}</div>
+              </div>
+              ${st.status === 'dapat_job' ? `<span class="badge b-job">Dapat Job</span>` : `<span class="badge b-belum_bayar">Belajar</span>`}
+            </div>
+            <div class="item-meta" style="margin-top:6px;">
+              Masuk: <strong class="text-success">${rupiah(paid)}</strong> · Sisa: <strong class="${rem > 0 ? 'text-danger' : 'text-success'}">${rupiah(rem)}</strong>
+              ${st.placement ? ` · ${esc(st.placement.company_name)} (${esc(statusLabel(st.placement.coe_status))})` : ''}
+            </div>
+          </div>
+        `;
+      }).join('') || '<div class="card empty">Tidak ada siswa sesuai filter.</div>'}
+    `;
+
+    container.querySelector('#st-search').oninput = (e) => { f.search = e.target.value; renderStudents(container); };
+    container.querySelector('#st-class').onchange = (e) => { f.class_id = e.target.value; renderStudents(container); };
+    container.querySelector('#st-year').onchange = (e) => { f.entry_year = e.target.value; renderStudents(container); };
+    container.querySelectorAll('[data-open-student]').forEach((el) => {
+      el.onclick = () => { ui.studentDetailId = Number(el.dataset.openStudent); ui.studentDetailTab = 'invoices'; render(); };
+    });
+    container.querySelector('#btn-add-student').onclick = showAddStudentModal;
+    container.querySelector('#btn-import-students').onclick = showImportStudentsModal;
+    container.querySelector('#btn-scan-qr-inline').onclick = showQrScannerModal;
+  }
+
+  // ===================== IMPORT DATA SISWA (CSV / COPY-PASTE EXCEL) =====================
+  function parseStudentImportRows(rawText) {
+    const lines = String(rawText || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const parsed = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      // Deteksi pemisah: Tab (copy dari Excel) / titik koma / koma
+      const sep = line.includes('\t') ? '\t' : (line.includes(';') ? ';' : ',');
+      const cols = line.split(sep).map((c) => c.trim().replace(/^"|"$/g, ''));
+      if (cols.length < 3) continue;
+      // Lewati baris header jika ada
+      if (i === 0 && /nama/i.test(cols[0]) && /kelas/i.test(cols[1])) continue;
+      const full_name = cols[0];
+      const class_name = cols[1];
+      const entry_year = parseInt(cols[2].replace(/\D/g, ''), 10);
+      if (!full_name || !class_name || !entry_year || entry_year < 2000) continue;
+      parsed.push({ full_name, class_name, entry_year });
+    }
+    return parsed;
+  }
+
+  function showImportStudentsModal() {
+    let previewRows = [];
+
+    openModal(`
+      <div class="modal-header">
+        <h3>Import Data Siswa</h3>
+        <button class="btn btn-sm btn-outline" data-close>Tutup</button>
+      </div>
+      <p class="item-meta" style="margin-top:0;">
+        Format minimal 3 kolom: <strong>Nama Siswa</strong>, <strong>Asal Kelas</strong>, <strong>Tahun Masuk</strong>.
+        Data lain (No. HP/WA, penempatan Jepang, perusahaan, kumiai, SO, dana talang, potongan, dll.) bisa diedit langsung di <strong>Detail Siswa</strong>.
+      </p>
+
+      <div class="btn-row" style="margin-bottom:10px;">
+        <button class="btn btn-sm btn-outline" id="imp-dl-tpl">⬇ Unduh Template CSV</button>
+      </div>
+
+      <div class="field">
+        <label>Upload File CSV</label>
+        <input type="file" id="imp-file" accept=".csv,.txt"/>
+      </div>
+
+      <div class="field">
+        <label>Atau Copy-Paste Langsung dari Excel / Google Sheets</label>
+        <textarea id="imp-paste" rows="5" placeholder="Ahmad Fauzi	Kelas A	2026&#10;Dewi Lestari	Kelas B	2025&#10;Andi Wijaya, Kelas A, 2026"></textarea>
+        <small>Mendukung pemisah Tab (dari Excel), koma (<code>,</code>), atau titik koma (<code>;</code>).</small>
+      </div>
+
+      <div id="imp-preview-wrap" class="hidden">
+        <strong style="font-size:12.5px;" id="imp-count"></strong>
+        <div class="import-preview">
+          <table class="data">
+            <thead><tr><th>No</th><th>Nama Siswa</th><th>Asal Kelas</th><th>Tahun Masuk</th></tr></thead>
+            <tbody id="imp-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <button class="btn btn-primary btn-block" id="imp-submit" disabled>Import Siswa & Buat Tagihan Default</button>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      const pasteEl = el.querySelector('#imp-paste');
+      const fileEl = el.querySelector('#imp-file');
+      const wrap = el.querySelector('#imp-preview-wrap');
+      const tbody = el.querySelector('#imp-tbody');
+      const countEl = el.querySelector('#imp-count');
+      const submitBtn = el.querySelector('#imp-submit');
+
+      const refreshPreview = () => {
+        previewRows = parseStudentImportRows(pasteEl.value);
+        if (!previewRows.length) {
+          wrap.classList.add('hidden');
+          submitBtn.disabled = true;
+          return;
+        }
+        wrap.classList.remove('hidden');
+        countEl.textContent = `Pratinjau ${previewRows.length} siswa siap di-import:`;
+        tbody.innerHTML = previewRows.map((r, idx) =>
+          `<tr><td>${idx + 1}</td><td>${esc(r.full_name)}</td><td>${esc(r.class_name)}</td><td>${r.entry_year}</td></tr>`
+        ).join('');
+        submitBtn.disabled = false;
+      };
+
+      pasteEl.oninput = refreshPreview;
+      fileEl.onchange = () => {
+        const f = fileEl.files?.[0];
+        if (!f) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          pasteEl.value = String(reader.result || '');
+          refreshPreview();
+        };
+        reader.readAsText(f, 'UTF-8');
+      };
+
+      el.querySelector('#imp-dl-tpl').onclick = () => {
+        const csv = '\uFEFFnama_siswa,asal_kelas,tahun_masuk\r\nAhmad Fauzi,Kelas A,2026\r\nDewi Lestari,Kelas B,2025\r\n';
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'template-import-siswa-tec.csv';
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+      };
+
+      submitBtn.onclick = () => {
+        if (!previewRows.length) return;
+        let createdCount = 0;
+        for (const r of previewRows) {
+          let cls = db.classes.find((c) => c.name.toLowerCase() === r.class_name.toLowerCase() && c.entry_year === r.entry_year);
+          if (!cls) {
+            cls = { id: nextId(db.classes), name: r.class_name, entry_year: r.entry_year };
+            db.classes.push(cls);
+          }
+          const sid = nextId(db.students);
+          const nis = `TEC${r.entry_year}-${String(sid).padStart(3, '0')}`;
+          db.students.push({
+            id: sid, nis, full_name: r.full_name, phone: '',
+            class_id: cls.id, entry_year: r.entry_year, status: 'aktif',
+            qr_token: uuid(), placement: null,
+          });
+          // Otomatis buat paket biaya belajar default Rp5,5jt
+          [[0, 'DP / Awal Pembelajaran', 1500000, 7], [1, 'Cicilan Tahap 1', 1500000, 30], [2, 'Cicilan Tahap 2', 1500000, 60], [3, 'Cicilan Tahap 3', 1000000, 90]].forEach(([stage, label, amt, days]) => {
+            const invId = nextId(db.invoices);
+            db.invoices.push({
+              id: invId, invoice_number: `INV-${r.entry_year}-${String(invId).padStart(6, '0')}`,
+              student_id: sid, payment_type: 'pembelajaran', stage_number: stage, stage_label: label,
+              base_amount: amt, discount_amount: 0, target_amount: amt, paid_amount: 0,
+              due_date: new Date(Date.now() + days * 86400000).toISOString().slice(0, 10), status: 'belum_bayar',
+            });
+          });
+          createdCount++;
+        }
+        addAudit('students.imported', `batch (${createdCount})`, `Import ${createdCount} data siswa (nama, kelas, tahun masuk)`);
+        saveState();
+        closeModal();
+        toast(`${createdCount} siswa berhasil di-import beserta tagihan pembelajaran default!`, 'success');
+        ui.tab = 'students';
+        render();
+      };
+    });
+  }
+
+  function showAddStudentModal() {
+    openModal(`
+      <div class="modal-header"><h3>Tambah Siswa Baru</h3><button class="btn btn-sm btn-outline" data-close>Tutup</button></div>
+      <form id="add-st-form">
+        <div class="form-grid">
+          <div class="field"><label>NIS *</label><input id="ns-nis" required placeholder="LPK2026-010"/></div>
+          <div class="field"><label>Tahun Masuk *</label><input id="ns-year" type="number" required value="2026"/></div>
+        </div>
+        <div class="field"><label>Nama Lengkap *</label><input id="ns-name" required/></div>
+        <div class="form-grid">
+          <div class="field"><label>Kelas *</label><select id="ns-class">${db.classes.map((c) => `<option value="${c.id}">${esc(c.name)} (${c.entry_year})</option>`).join('')}</select></div>
+          <div class="field"><label>No. HP / WA</label><input id="ns-phone" placeholder="0812..."/></div>
+        </div>
+        <p class="item-meta">Otomatis menerbitkan paket pembelajaran Rp5.500.000 (DP Rp1.500.000 + 3 cicilan).</p>
+        <button class="btn btn-primary btn-block" type="submit">Simpan & Terbitkan Tagihan</button>
+      </form>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      el.querySelector('#add-st-form').onsubmit = (e) => {
+        e.preventDefault();
+        const id = nextId(db.students);
+        const st = {
+          id, nis: el.querySelector('#ns-nis').value.trim(), full_name: el.querySelector('#ns-name').value.trim(),
+          phone: el.querySelector('#ns-phone').value.trim(), class_id: Number(el.querySelector('#ns-class').value),
+          entry_year: Number(el.querySelector('#ns-year').value), status: 'aktif', qr_token: uuid(), placement: null,
+        };
+        db.students.push(st);
+        [[0, 'DP / Awal Pembelajaran', 1500000, 7], [1, 'Cicilan Tahap 1', 1500000, 30], [2, 'Cicilan Tahap 2', 1500000, 60], [3, 'Cicilan Tahap 3', 1000000, 90]].forEach(([stage, label, amt, days]) => {
+          const invId = nextId(db.invoices);
+          db.invoices.push({
+            id: invId, invoice_number: `INV-2026-${String(invId).padStart(6, '0')}`,
+            student_id: id, payment_type: 'pembelajaran', stage_number: stage, stage_label: label,
+            base_amount: amt, discount_amount: 0, target_amount: amt, paid_amount: 0,
+            due_date: new Date(Date.now() + days * 86400000).toISOString().slice(0, 10), status: 'belum_bayar',
+          });
+        });
+        addAudit('student.created', `student #${id}`, `Tambah siswa ${st.full_name} + paket pembelajaran Rp5,5jt`);
+        saveState();
+        closeModal();
+        toast('Siswa & tagihan otomatis dibuat!', 'success');
+        ui.studentDetailId = id;
+        render();
+      };
+    });
+  }
+
+  function renderStudentDetail(container, stId) {
+    const st = getStudent(stId);
+    if (!st) { ui.studentDetailId = null; render(); return; }
+    const cls = getClass(st.class_id);
+    const invs = db.invoices.filter((i) => i.student_id === st.id);
+    const activeInvs = invs.filter((i) => i.status !== 'batal');
+    const totalTarget = activeInvs.reduce((a, i) => a + i.target_amount, 0);
+    const totalPaid = activeInvs.reduce((a, i) => a + i.paid_amount, 0);
+    const jobPhasePaid = activeInvs.filter((i) => i.payment_type === 'job' && i.paid_amount > 0).reduce((m, i) => Math.max(m, i.stage_number), 0);
+    const directWa = waUrl(st.phone, `Halo ${st.full_name}, ini pesan dari Tim Keuangan LPK.`);
+
+    container.innerHTML = `
+      <div class="btn-row" style="margin-bottom:10px;">
+        <button class="btn btn-sm btn-outline" id="btn-back-list">← Kembali</button>
+        ${directWa ? `<a class="btn btn-sm btn-success" href="${esc(directWa)}" target="_blank" rel="noopener">WhatsApp Siswa</a>` : ''}
+      </div>
+
+      <div class="card">
+        <div class="item-head">
+          <div>
+            <div class="item-title" style="font-size:16.5px;">${esc(st.full_name)}</div>
+            <div class="item-meta">${esc(st.nis)} · ${esc(cls?.name || '-')} · Masuk ${st.entry_year}</div>
+          </div>
+          ${st.status === 'dapat_job' ? `<span class="badge b-job">Dapat Job</span>` : `<span class="badge b-belum_bayar">Belajar</span>`}
+        </div>
+        <div class="grid-3" style="margin-top:10px;">
+          <div><div class="kpi-label">Total Target</div><strong>${rupiah(totalTarget)}</strong></div>
+          <div><div class="kpi-label">Terbayar</div><strong class="text-success">${rupiah(totalPaid)}</strong></div>
+          <div><div class="kpi-label">Sisa</div><strong class="text-danger">${rupiah(Math.max(0, totalTarget - totalPaid))}</strong></div>
+        </div>
+      </div>
+
+      <div class="tabs">
+        <button class="tab-btn ${ui.studentDetailTab === 'invoices' ? 'active' : ''}" data-dtab="invoices">Tagihan (${invs.length})</button>
+        <button class="tab-btn ${ui.studentDetailTab === 'placement' ? 'active' : ''}" data-dtab="placement">Penempatan Jepang</button>
+        <button class="tab-btn ${ui.studentDetailTab === 'qr' ? 'active' : ''}" data-dtab="qr">QR Identitas</button>
+      </div>
+      <div id="sd-body"></div>
+    `;
+
+    container.querySelector('#btn-back-list').onclick = () => { ui.studentDetailId = null; render(); };
+    container.querySelectorAll('[data-dtab]').forEach((b) => {
+      b.onclick = () => { ui.studentDetailTab = b.dataset.dtab; renderStudentDetail(container, stId); };
+    });
+
+    const body = container.querySelector('#sd-body');
+    if (ui.studentDetailTab === 'invoices') {
+      body.innerHTML = invs.map((inv) => {
+        const invPays = db.payments.filter((p) => p.invoice_id === inv.id);
+        const remindWa = waUrl(st.phone, `Halo ${st.full_name}, pengingat LPK untuk ${inv.stage_label} (sisa ${rupiah(remaining(inv))}, jatuh tempo ${fmtDate(inv.due_date)}).`);
+        return `
+          <div class="card">
+            <div class="item-head">
+              <div>
+                <div class="item-title">${esc(inv.stage_label)}</div>
+                <div class="item-meta">${esc(inv.invoice_number)} · Tempo: ${fmtDate(inv.due_date)}</div>
+              </div>
+              ${badge(inv.status)}
+            </div>
+            <div class="kv-row"><span>Target (Potongan: ${rupiah(inv.discount_amount)})</span><strong>${rupiah(inv.target_amount)}</strong></div>
+            <div class="kv-row"><span>Masuk / Sisa</span><strong><span class="text-success">${rupiah(inv.paid_amount)}</span> / <span class="text-danger">${rupiah(remaining(inv))}</span></strong></div>
+            ${invPays.length ? `
+              <div class="pay-mini-list">
+                ${invPays.map((p) => `
+                  <div class="pay-mini-row">
+                    <span>${esc(p.method === 'manual_transfer' ? 'Manual' : p.method.toUpperCase())} · <strong>${rupiah(p.gross_amount)}</strong> ${badge(p.status)}</span>
+                    <span class="btn-row">
+                      ${p.method === 'manual_transfer' ? `<button class="btn btn-sm btn-outline" data-sd-proof="${p.id}">Bukti</button>` : ''}
+                      ${p.status === 'paid' ? `<button class="btn btn-sm btn-outline-primary" data-sd-kwt="${p.id}">Kuitansi</button>` : ''}
+                      ${p.status === 'paid' && isSachou() ? `<button class="btn btn-sm btn-outline-danger" data-sd-void="${p.id}">Void</button>` : ''}
+                    </span>
+                  </div>
+                `).join('')}
+              </div>
+            ` : ''}
+            ${inv.status !== 'batal' ? `
+              <div class="btn-row" style="margin-top:10px;">
+                ${inv.status !== 'lunas' ? `<button class="btn btn-sm btn-primary" data-man-inv="${inv.id}">+ Input Transfer Manual</button>` : ''}
+                ${inv.status !== 'lunas' ? `<button class="btn btn-sm btn-outline-primary" data-gw-inv="${inv.id}">QRIS / VA Midtrans</button>` : ''}
+                ${remindWa && inv.status !== 'lunas' ? `<a class="btn btn-sm btn-success" href="${esc(remindWa)}" target="_blank" rel="noopener">WA Tagih</a>` : ''}
+                ${isSachou() ? `
+                  <button class="btn btn-sm btn-outline" data-edit-inv="${inv.id}">Atur Nominal</button>
+                  <button class="btn btn-sm btn-outline-danger" data-cancel-inv="${inv.id}">Batalkan</button>
+                ` : `<span class="badge b-batal">🔒 Edit/Batal: Sachou</span>`}
+              </div>
+            ` : `<div class="item-meta text-danger" style="margin-top:4px;">Alasan batal: ${esc(inv.cancelled_reason || '-')}</div>`}
+          </div>
+        `;
+      }).join('');
+
+      body.querySelectorAll('[data-sd-proof]').forEach((b) => { b.onclick = () => showProofModal(db.payments.find((p) => p.id === Number(b.dataset.sdProof)), true); });
+      body.querySelectorAll('[data-sd-kwt]').forEach((b) => { b.onclick = () => printReceipt(db.payments.find((p) => p.id === Number(b.dataset.sdKwt))); });
+      body.querySelectorAll('[data-sd-void]').forEach((b) => { b.onclick = () => voidPaidPaymentModal(db.payments.find((p) => p.id === Number(b.dataset.sdVoid))); });
+      body.querySelectorAll('[data-man-inv]').forEach((b) => { b.onclick = () => showManualInputModal(Number(b.dataset.manInv)); });
+      body.querySelectorAll('[data-gw-inv]').forEach((b) => { b.onclick = () => showGatewayModal(db.invoices.find((i) => i.id === Number(b.dataset.gwInv))); });
+      body.querySelectorAll('[data-edit-inv]').forEach((b) => { b.onclick = () => showEditInvoiceModal(db.invoices.find((i) => i.id === Number(b.dataset.editInv))); });
+      body.querySelectorAll('[data-cancel-inv]').forEach((b) => { b.onclick = () => showCancelInvoiceModal(db.invoices.find((i) => i.id === Number(b.dataset.cancelInv))); });
+    } else if (ui.studentDetailTab === 'placement') {
+      const p = st.placement;
+      body.innerHTML = p ? `
+        <div class="card">
+          <div class="item-head"><strong style="font-size:15px;">Detail Penempatan Jepang</strong>${badge(p.coe_status)}</div>
+          <div class="kv-row"><span>Perusahaan (Kaisha)</span><strong>${esc(p.company_name)}</strong></div>
+          <div class="kv-row"><span>Kumiai</span><strong>${esc(p.kumiai_name)}</strong></div>
+          <div class="kv-row"><span>SO (Sending Org)</span><strong>${esc(p.so_name)}</strong></div>
+          <div class="kv-row"><span>Lokasi di Jepang</span><strong>${esc(p.placement_location)}</strong></div>
+          <div class="kv-row"><span>Dana Talang</span><strong>${p.uses_dana_talang ? `Ya (${esc(p.dana_talang_provider || '-')} · ${rupiah(p.dana_talang_amount)})` : 'Tidak'}</strong></div>
+          <div class="kv-row"><span>Progress Bayar Job</span><strong class="text-primary">Phase ${jobPhasePaid}</strong></div>
+          <div class="kv-row"><span>Tanggal COE Turun</span><strong>${fmtDate(p.coe_issued_at)}</strong></div>
+          <div class="btn-row" style="margin-top:12px;">
+            <button class="btn btn-outline btn-sm" id="btn-edit-place">Ubah Data Penempatan</button>
+            ${p.coe_status !== 'turun' ? `<button class="btn btn-success btn-sm" id="btn-coe-turun">✓ Konfirmasi COE Turun (Terbit Phase 2 Rp30jt)</button>` : ''}
+          </div>
+        </div>
+      ` : `
+        <div class="card empty">
+          <p>Siswa belum memiliki data penempatan job Jepang.</p>
+          <button class="btn btn-primary" id="btn-edit-place">Isi Penempatan & Terbitkan Phase 1 (Rp25jt)</button>
+        </div>
+      `;
+      body.querySelector('#btn-edit-place').onclick = () => showPlacementModal(st);
+      const coeBtn = body.querySelector('#btn-coe-turun');
+      if (coeBtn) {
+        coeBtn.onclick = () => {
+          p.coe_status = 'turun';
+          p.coe_issued_at = new Date().toISOString().slice(0, 10);
+          if (!db.invoices.some((i) => i.student_id === st.id && i.payment_type === 'job' && i.stage_number === 2 && i.status !== 'batal')) {
+            const id = nextId(db.invoices);
+            db.invoices.push({
+              id, invoice_number: `INV-2026-${String(id).padStart(6, '0')}`,
+              student_id: st.id, payment_type: 'job', stage_number: 2, stage_label: 'Phase 2 - Saat COE Turun',
+              base_amount: 30000000, discount_amount: 0, target_amount: 30000000, paid_amount: 0,
+              due_date: new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10), status: 'belum_bayar',
+            });
+          }
+          addAudit('placement.coe_issued', `student #${st.id}`, 'COE turun — otomatis terbitkan Phase 2 Rp30.000.000');
+          saveState();
+          toast('COE TURUN! Tagihan Phase 2 (Rp30.000.000) otomatis diterbitkan.', 'success');
+          renderStudentDetail(container, stId);
+        };
+      }
+    } else {
+      body.innerHTML = `
+        <div class="card qr-card">
+          <strong style="font-size:15px;">QR Identitas Siswa</strong>
+          <div class="qr-frame"><canvas id="st-qr-canvas"></canvas></div>
+          <div style="font-weight:800;">${esc(st.nis)}</div>
+          <div class="item-meta">ID acak (tanpa data pribadi):<br/><code>${esc(st.qr_token)}</code></div>
+          ${isSachou() ? `<button class="btn btn-outline btn-sm" style="margin-top:12px;" id="btn-rotate-qr">🔄 Regenerate Token QR (Sachou)</button>` : ''}
+        </div>
+      `;
+      window.LPK_QR.draw(body.querySelector('#st-qr-canvas'), st.qr_token, 210);
+      const rb = body.querySelector('#btn-rotate-qr');
+      if (rb) {
+        rb.onclick = () => {
+          if (!requireSachou('Regenerate QR')) return;
+          st.qr_token = uuid();
+          addAudit('student.qr_rotated', `student #${st.id}`, 'Regenerasi QR identitas siswa oleh Sachou');
+          saveState();
+          toast('QR baru dibuat. QR lama tidak berlaku.', 'success');
+          renderStudentDetail(container, stId);
+        };
+      }
+    }
+  }
+
+  function showEditInvoiceModal(inv) {
+    if (!requireSachou('Ubah Nominal / Potongan Tagihan')) return;
+    openModal(`
+      <div class="modal-header"><h3>Atur ${esc(inv.stage_label)} (Sachou)</h3><button class="btn btn-sm btn-outline" data-close>Tutup</button></div>
+      <form id="edit-inv-form">
+        <div class="form-grid">
+          <div class="field"><label>Nominal Dasar (Rp)</label><input id="ei-base" type="number" value="${inv.base_amount}" required/></div>
+          <div class="field"><label>Potongan (Rp)</label><input id="ei-disc" type="number" value="${inv.discount_amount}" required/></div>
+        </div>
+        <div class="field"><label>Jatuh Tempo</label><input id="ei-due" type="date" value="${esc(inv.due_date || '')}"/></div>
+        <div class="field"><label>Alasan Perubahan (Wajib)</label><textarea id="ei-reason" rows="2" required minlength="5"></textarea></div>
+        <button class="btn btn-primary btn-block" type="submit">Simpan Perubahan</button>
+      </form>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      el.querySelector('#edit-inv-form').onsubmit = (e) => {
+        e.preventDefault();
+        const base = Number(el.querySelector('#ei-base').value);
+        const disc = Number(el.querySelector('#ei-disc').value);
+        const target = base - disc;
+        if (target < inv.paid_amount || target <= 0) {
+          toast('Target tidak boleh lebih kecil dari nominal yang sudah masuk.', 'error');
+          return;
+        }
+        const reason = el.querySelector('#ei-reason').value.trim();
+        inv.base_amount = base; inv.discount_amount = disc; inv.target_amount = target;
+        inv.due_date = el.querySelector('#ei-due').value || null;
+        syncInvoice(inv);
+        addAudit('invoice.updated_by_sachou', inv.invoice_number, reason);
+        saveState();
+        closeModal();
+        toast('Tagihan diperbarui & masuk Audit Log.', 'success');
+        render();
+      };
+    });
+  }
+
+  function showCancelInvoiceModal(inv) {
+    if (!requireSachou('Batalkan Tagihan')) return;
+    openModal(`
+      <div class="modal-header"><h3>Batalkan Tagihan (Sachou)</h3><button class="btn btn-sm btn-outline" data-close>Tutup</button></div>
+      <p class="item-meta">Tagihan <strong>${esc(inv.invoice_number)}</strong> tidak dihapus, hanya diubah menjadi <strong>BATAL</strong>.</p>
+      <form id="cancel-inv-form">
+        <div class="field"><label>Alasan Pembatalan (Wajib)</label><textarea id="ci-reason" rows="3" required minlength="5"></textarea></div>
+        <button class="btn btn-danger btn-block" type="submit">Konfirmasi Batalkan</button>
+      </form>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      el.querySelector('#cancel-inv-form').onsubmit = (e) => {
+        e.preventDefault();
+        if (db.payments.some((p) => p.invoice_id === inv.id && p.status === 'paid')) {
+          toast('Void dulu transaksi paid pada tagihan ini sebelum membatalkan.', 'error');
+          return;
+        }
+        const reason = el.querySelector('#ci-reason').value.trim();
+        inv.status = 'batal';
+        inv.cancelled_reason = reason;
+        addAudit('invoice.cancelled_by_sachou', inv.invoice_number, reason);
+        saveState();
+        closeModal();
+        toast('Tagihan dibatalkan.');
+        render();
+      };
+    });
+  }
+
+  function showPlacementModal(st) {
+    const p = st.placement || {};
+    openModal(`
+      <div class="modal-header"><h3>Penempatan Jepang — ${esc(st.full_name)}</h3><button class="btn btn-sm btn-outline" data-close>Tutup</button></div>
+      <form id="place-form">
+        <div class="field"><label>Perusahaan (Kaisha) *</label><input id="pl-comp" required value="${esc(p.company_name || '')}"/></div>
+        <div class="field"><label>Kumiai *</label><input id="pl-kum" required value="${esc(p.kumiai_name || '')}"/></div>
+        <div class="field"><label>SO (Sending Org) *</label><input id="pl-so" required value="${esc(p.so_name || '')}"/></div>
+        <div class="field"><label>Lokasi di Jepang *</label><input id="pl-loc" required value="${esc(p.placement_location || '')}"/></div>
+        <div class="field"><label><input type="checkbox" id="pl-talang" ${p.uses_dana_talang ? 'checked' : ''} style="width:auto;margin-right:6px;"/>Menggunakan Dana Talang?</label></div>
+        <div id="talang-extra" class="${p.uses_dana_talang ? '' : 'hidden'} form-grid">
+          <div class="field"><label>Lembaga Talang</label><input id="pl-tprov" value="${esc(p.dana_talang_provider || '')}"/></div>
+          <div class="field"><label>Nominal Talang (Rp)</label><input id="pl-tamt" type="number" value="${esc(p.dana_talang_amount || '')}"/></div>
+        </div>
+        <button class="btn btn-primary btn-block" type="submit">Simpan & Terbitkan Phase 1 (Rp25jt)</button>
+      </form>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      el.querySelector('#pl-talang').onchange = (e) => el.querySelector('#talang-extra').classList.toggle('hidden', !e.target.checked);
+      el.querySelector('#place-form').onsubmit = (e) => {
+        e.preventDefault();
+        const uses = el.querySelector('#pl-talang').checked;
+        st.placement = {
+          company_name: el.querySelector('#pl-comp').value.trim(),
+          kumiai_name: el.querySelector('#pl-kum').value.trim(),
+          so_name: el.querySelector('#pl-so').value.trim(),
+          placement_location: el.querySelector('#pl-loc').value.trim(),
+          uses_dana_talang: uses,
+          dana_talang_provider: uses ? el.querySelector('#pl-tprov').value.trim() : null,
+          dana_talang_amount: uses ? Number(el.querySelector('#pl-tamt').value || 0) : null,
+          coe_status: p.coe_status || 'proses',
+          coe_issued_at: p.coe_issued_at || null,
+        };
+        st.status = 'dapat_job';
+        if (!db.invoices.some((i) => i.student_id === st.id && i.payment_type === 'job' && i.stage_number === 1 && i.status !== 'batal')) {
+          const id = nextId(db.invoices);
+          db.invoices.push({
+            id, invoice_number: `INV-2026-${String(id).padStart(6, '0')}`,
+            student_id: st.id, payment_type: 'job', stage_number: 1, stage_label: 'Phase 1 - Awal Dapat Job',
+            base_amount: 25000000, discount_amount: 0, target_amount: 25000000, paid_amount: 0,
+            due_date: new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10), status: 'belum_bayar',
+          });
+        }
+        addAudit('placement.saved', `student #${st.id}`, `Simpan penempatan ${st.placement.company_name}`);
+        saveState();
+        closeModal();
+        toast('Penempatan disimpan & tagihan Phase 1 (Rp25jt) siap.', 'success');
+        render();
+      };
+    });
+  }
+
+  // ===================== QRIS / VA GENERATOR (UNTUK DIKIRIM KE SISWA) =====================
+  function showGatewayModal(inv) {
+    const rem = remaining(inv);
+    let method = rem <= CFG.qrisMaxAmount ? 'qris' : 'virtual_account';
+    openModal(`
+      <div class="modal-header"><h3>Buat QRIS / VA Midtrans</h3><button class="btn btn-sm btn-outline" data-close>Tutup</button></div>
+      <div class="item-meta">Kirim gambar QRIS atau nomor VA ke WhatsApp siswa agar pembayaran dari DANA / SeaBank terdeteksi otomatis.</div>
+      <div class="field" style="margin-top:8px;"><label>Nominal (Rp)</label><input id="gw-amt" type="number" min="1000" max="${rem}" value="${rem}"/></div>
+      <div id="gw-opts"></div>
+      <div id="gw-bank-wrap" class="field hidden"><label>Bank VA</label><select id="gw-bank"><option value="bca">BCA VA</option><option value="bni">BNI VA</option><option value="bri">BRI VA</option><option value="mandiri">Mandiri Bill</option><option value="permata">Permata VA</option></select></div>
+      <button class="btn btn-primary btn-block" id="gw-go">Buat Kode Pembayaran</button>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      const amtInput = el.querySelector('#gw-amt');
+      const opts = el.querySelector('#gw-opts');
+      const bankWrap = el.querySelector('#gw-bank-wrap');
+
+      const draw = () => {
+        const amt = Number(amtInput.value || 0);
+        const qOk = amt > 0 && amt <= CFG.qrisMaxAmount;
+        if (!qOk && method === 'qris') method = 'virtual_account';
+        opts.innerHTML = `
+          <div class="pay-option ${method === 'qris' ? 'selected' : ''} ${!qOk ? 'disabled' : ''}" data-m="qris">
+            <input type="radio" ${method === 'qris' ? 'checked' : ''} ${!qOk ? 'disabled' : ''}/>
+            <div><strong>QRIS Dinamis</strong><div class="item-meta">${qOk ? 'Otomatis DANA / SeaBank / m-Banking' : 'Nonaktif (> Rp10.000.000)'}</div></div>
+          </div>
+          <div class="pay-option ${method === 'virtual_account' ? 'selected' : ''}" data-m="virtual_account">
+            <input type="radio" ${method === 'virtual_account' ? 'checked' : ''}/>
+            <div><strong>Virtual Account Midtrans</strong><div class="item-meta">Cocok untuk Phase Job Rp25jt / Rp30jt</div></div>
+          </div>
+        `;
+        bankWrap.classList.toggle('hidden', method !== 'virtual_account');
+        opts.querySelectorAll('[data-m]').forEach((o) => { o.onclick = () => { if (!o.classList.contains('disabled')) { method = o.dataset.m; draw(); } }; });
+      };
+      amtInput.oninput = draw;
+      draw();
+
+      el.querySelector('#gw-go').onclick = () => {
+        const amt = Number(amtInput.value || 0);
+        if (amt <= 0 || amt > rem) { toast('Nominal tidak valid.', 'error'); return; }
+        const pid = nextId(db.payments);
+        const orderId = `LPK-INV${inv.id}-${Date.now().toString().slice(-6)}`;
+        const fee = method === 'qris' ? (amt <= 100000 ? 0 : Math.round(amt * 0.007)) : 4000;
+        const bank = method === 'virtual_account' ? el.querySelector('#gw-bank').value : null;
+        const p = {
+          id: pid, payment_number: `PAY-2026-${String(pid).padStart(6, '0')}`, order_id: orderId,
+          invoice_id: inv.id, student_id: inv.student_id, method, channel: method === 'qris' ? 'midtrans_qris' : `${bank}_va`,
+          gross_amount: amt, gateway_fee: fee, net_amount: amt - fee, status: 'pending', paid_at: null,
+          reference_number: `MT-${orderId}`,
+          qr_string: method === 'qris' ? `000201010212LPK-QRIS-${orderId}-${amt}` : null,
+          va_number: method === 'virtual_account' ? `3901${String(Math.floor(1000000000 + Math.random() * 8999999999))}` : null,
+          va_bank: bank, input_by: session.user.name, verified_by: null,
+        };
+        db.payments.push(p);
+        syncInvoice(inv);
+        saveState();
+        openModal(`
+          <div class="modal-header"><h3>${method === 'qris' ? 'QRIS Dinamis Siap Dikirim' : 'Virtual Account Siap Dikirim'}</h3><button class="btn btn-sm btn-outline" data-close>Tutup</button></div>
+          <div style="text-align:center;">
+            <div style="font-size:24px;font-weight:800;color:#1E3A8A;">${rupiah(amt)}</div>
+            ${method === 'qris'
+              ? `<div class="qr-frame"><canvas id="gw-qr"></canvas></div><div><button class="btn btn-sm btn-outline" id="gw-dl">⬇ Unduh Gambar QR (Kirim ke WA Siswa)</button></div>`
+              : `<div class="card"><strong>${esc(bank.toUpperCase())} VA</strong><div style="font-size:20px;font-weight:800;margin:6px 0;">${esc(p.va_number)}</div></div>`
+            }
+            <div style="margin-top:12px;"><button class="btn btn-success btn-block" id="gw-sim">⚡ Simulasikan Webhook Lunas Otomatis</button></div>
+          </div>
+        `, (m2) => {
+          m2.querySelector('[data-close]').onclick = () => { closeModal(); render(); };
+          if (method === 'qris') {
+            const c = m2.querySelector('#gw-qr');
+            window.LPK_QR.draw(c, p.qr_string, 210);
+            m2.querySelector('#gw-dl').onclick = () => {
+              const a = document.createElement('a'); a.href = c.toDataURL('image/png'); a.download = `qris-${orderId}.png`; a.click();
+            };
+          }
+          m2.querySelector('#gw-sim').onclick = () => {
+            p.status = 'paid'; p.paid_at = new Date().toISOString(); p.verified_by = 'Otomatis (Midtrans Webhook)';
+            p.receipt_number = `KWT/LPK/2026/12/${String(p.id).padStart(5, '0')}`; p.verification_code = uuid();
+            syncInvoice(inv);
+            addAudit('payment.webhook_paid', p.payment_number, `Settlement otomatis ${rupiah(amt)}`);
+            saveState(); closeModal(); toast('Webhook lunas diterima!', 'success'); render();
+          };
+        });
+      };
+    });
+  }
+
+  // ===================== SCAN QR =====================
+  function showQrScannerModal() {
+    openModal(`
+      <div class="modal-header"><h3>Scan QR Identitas Siswa</h3><button class="btn btn-sm btn-outline" data-close>Tutup</button></div>
+      <div class="field"><label>Masukkan / Scan Token QR</label><input id="qr-input" placeholder="7f1c2e4a-..."/></div>
+      <button class="btn btn-primary btn-block" id="btn-lookup-qr">Buka Data Siswa</button>
+      <div style="margin-top:12px;border-top:1px solid #E2E8F0;padding-top:10px;">
+        <div class="item-meta" style="margin-bottom:6px;">Simulasi scan cepat:</div>
+        <div class="btn-row">${db.students.map((s) => `<button class="btn btn-sm btn-outline" data-sim-qr="${esc(s.qr_token)}">${esc(s.nis)} (${esc(s.full_name)})</button>`).join('')}</div>
+      </div>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      const openBy = (tok) => {
+        const st = db.students.find((s) => s.qr_token === tok.trim());
+        if (!st) { toast('QR tidak ditemukan atau sudah tidak berlaku.', 'error'); return; }
+        closeModal(); ui.tab = 'students'; ui.studentDetailId = st.id; ui.studentDetailTab = 'invoices'; render();
+      };
+      el.querySelector('#btn-lookup-qr').onclick = () => openBy(el.querySelector('#qr-input').value);
+      el.querySelectorAll('[data-sim-qr]').forEach((b) => { b.onclick = () => openBy(b.dataset.simQr); });
+    });
+  }
+
+  // ===================== REPORTS (RAPI & JELAS — PDF / EXCEL .XLS) =====================
+  function renderReports(container) {
+    const f = ui.reportFilter;
+    const years = [...new Set(db.classes.map((c) => c.entry_year))].sort((a, b) => b - a);
+    const tabs = [
+      ['monthly-variance', 'Minus Bulanan'],
+      ['transactions', 'Rincian Transaksi'],
+      ['arrears', 'Tunggakan'],
+      ['stage-summary', 'Rekap Per Tahap'],
+      ['job-placements', 'Siswa Dapat Job'],
+    ];
+
+    container.innerHTML = `
+      <div class="tabs">
+        ${tabs.map(([k, l]) => `<button class="tab-btn ${ui.reportTab === k ? 'active' : ''}" data-rtab="${k}">${l}</button>`).join('')}
+      </div>
+
+      <div class="card">
+        <div class="form-grid">
+          <div class="field" style="margin:0;"><label>Bulan (Minus)</label><input id="rf-month" type="month" value="${esc(ui.month)}"/></div>
+          <div class="field" style="margin:0;"><label>Kelas</label>
+            <select id="rf-class"><option value="">Semua Kelas</option>${db.classes.map((c) => `<option value="${c.id}" ${Number(f.class_id) === c.id ? 'selected' : ''}>${esc(c.name)} (${c.entry_year})</option>`).join('')}</select>
+          </div>
+          <div class="field" style="margin:0;"><label>Tahun Masuk</label>
+            <select id="rf-year"><option value="">Semua Tahun</option>${years.map((y) => `<option value="${y}" ${Number(f.entry_year) === y ? 'selected' : ''}>${y}</option>`).join('')}</select>
+          </div>
+          <div class="field" style="margin:0;"><label>Metode</label>
+            <select id="rf-method"><option value="">Semua</option><option value="qris" ${f.method === 'qris' ? 'selected' : ''}>QRIS</option><option value="virtual_account" ${f.method === 'virtual_account' ? 'selected' : ''}>Virtual Account</option><option value="manual_transfer" ${f.method === 'manual_transfer' ? 'selected' : ''}>Transfer Manual</option></select>
+          </div>
+        </div>
+        <div class="btn-row" style="margin-top:12px;">
+          <button class="btn btn-sm btn-outline-danger" id="btn-export-pdf">📄 Unduh / Cetak PDF Resmi</button>
+          <button class="btn btn-sm btn-success" id="btn-export-xlsx">📊 Unduh Excel Rapi (.xls)</button>
+        </div>
+      </div>
+
+      <div id="rep-body"></div>
+    `;
+
+    container.querySelectorAll('[data-rtab]').forEach((b) => { b.onclick = () => { ui.reportTab = b.dataset.rtab; renderReports(container); }; });
+    container.querySelector('#rf-month').onchange = (e) => { ui.month = e.target.value; renderReports(container); };
+    container.querySelector('#rf-class').onchange = (e) => { f.class_id = e.target.value; renderReports(container); };
+    container.querySelector('#rf-year').onchange = (e) => { f.entry_year = e.target.value; renderReports(container); };
+    container.querySelector('#rf-method').onchange = (e) => { f.method = e.target.value; renderReports(container); };
+
+    const filterLabelParts = [`Bulan ${ui.month}`];
+    if (f.class_id) filterLabelParts.push(`Kelas ${getClass(f.class_id)?.name || ''}`);
+    if (f.entry_year) filterLabelParts.push(`Tahun Masuk ${f.entry_year}`);
+    if (f.method) filterLabelParts.push(`Metode ${f.method}`);
+    const subtitle = filterLabelParts.join(' · ');
+
+    const body = container.querySelector('#rep-body');
+    let reportDoc = null;
+
+    if (ui.reportTab === 'monthly-variance') {
+      const mv = calcMonthlyVariance(ui.month, f);
+      reportDoc = {
+        title: `LAPORAN TARGET VS REALISASI (MINUS BULANAN)`,
+        subtitle,
+        note: 'Ringkasan di atas menghitung seluruh tagihan jatuh tempo bulan ini (termasuk yang sudah lunas). Tabel di bawah hanya menampilkan tagihan yang masih kurang bayar / minus.',
+        summary: [
+          ['Target Jatuh Tempo', rupiah(mv.target)],
+          ['Realisasi Masuk', rupiah(mv.realized), 'success'],
+          ['Selisih / Minus', signedRupiah(mv.variance), mv.variance < 0 ? 'danger' : 'success'],
+          ['Cash-In Bersih (Net)', rupiah(mv.cashNet)],
+        ],
+        columns: [
+          { label: 'No', align: 'center', nowrap: true }, { label: 'NIS', nowrap: true }, { label: 'Nama Siswa', nowrap: true },
+          { label: 'Kelas / Thn', nowrap: true }, { label: 'Tahap' },
+          { label: 'Target', align: 'right', type: 'money' },
+          { label: 'Masuk', align: 'right', type: 'money' },
+          { label: 'Minus', align: 'right', type: 'money' },
+          { label: 'Tempo', nowrap: true }, { label: 'Status', nowrap: true },
+        ],
+        rows: mv.shortfall.map((r, i) => [i + 1, r.nis, r.full_name, `${r.class_name} (${r.entry_year})`, r.stage_label, r.target_amount, r.paid_amount, r.shortfall_amount, fmtDate(r.due_date), statusLabel(r.status)]),
+        totals: ['', '', '', '', 'TOTAL MINUS', mv.shortfall.reduce((a, r) => a + r.target_amount, 0), mv.shortfall.reduce((a, r) => a + r.paid_amount, 0), mv.shortfall.reduce((a, r) => a + r.shortfall_amount, 0), '', ''],
+      };
+      body.innerHTML = `
+        ${varianceCardHtml(mv, false)}
+        <div class="section-title"><span>Daftar Siswa Penyumbang Minus (${mv.shortfall.length})</span></div>
+        ${mv.shortfall.map((r) => `
+          <div class="card">
+            <div class="item-head">
+              <div><div class="item-title">${esc(r.full_name)}</div><div class="item-meta">${esc(r.nis)} · ${esc(r.class_name)} (${r.entry_year}) · ${esc(r.stage_label)}</div></div>
+              ${badge(r.status)}
+            </div>
+            <div class="item-meta">Target ${rupiah(r.target_amount)} · Masuk ${rupiah(r.paid_amount)} · <strong class="text-danger">Minus ${rupiah(r.shortfall_amount)}</strong></div>
+            ${r.wa ? `<div class="btn-row" style="margin-top:8px;"><a class="btn btn-sm btn-success" href="${esc(r.wa)}" target="_blank" rel="noopener">📱 Hubungi via WhatsApp</a></div>` : ''}
+          </div>
+        `).join('') || '<div class="card empty">Tidak ada minus di bulan ini!</div>'}
+      `;
+    } else if (ui.reportTab === 'transactions') {
+      const list = calcTransactions(f);
+      const totGross = list.reduce((a, p) => a + p.gross_amount, 0);
+      const totFee = list.reduce((a, p) => a + p.gateway_fee, 0);
+      const totNet = list.reduce((a, p) => a + p.net_amount, 0);
+      reportDoc = {
+        title: 'LAPORAN RINCIAN TRANSAKSI PEMBAYARAN SISWA',
+        subtitle,
+        summary: [
+          ['Total Transaksi', `${list.length} transaksi`],
+          ['Total Gross', rupiah(totGross)],
+          ['Biaya MDR / VA', rupiah(totFee)],
+          ['Total Net Masuk', rupiah(totNet), 'success'],
+        ],
+        columns: [
+          { label: 'No', align: 'center' }, { label: 'Tanggal' }, { label: 'No. Kuitansi' },
+          { label: 'Siswa' }, { label: 'Kelas / Thn' }, { label: 'Tahap' },
+          { label: 'Metode' }, { label: 'Gross', align: 'right', type: 'money' },
+          { label: 'Fee', align: 'right', type: 'money' }, { label: 'Net', align: 'right', type: 'money' },
+          { label: 'Approver' },
+        ],
+        rows: list.map((p, i) => {
+          const st = getStudent(p.student_id);
+          const inv = db.invoices.find((x) => x.id === p.invoice_id);
+          return [i + 1, fmtDate(p.paid_at), p.receipt_number || '-', st?.full_name, `${getClass(st?.class_id)?.name}/${st?.entry_year}`, inv?.stage_label, p.method, p.gross_amount, p.gateway_fee, p.net_amount, p.verified_by || '-'];
+        }),
+        totals: ['', '', '', '', '', '', 'TOTAL', totGross, totFee, totNet, ''],
+      };
+      body.innerHTML = `<div class="card table-wrap"><table class="data"><thead><tr><th>Tanggal</th><th>Siswa</th><th>Tahap</th><th>Metode</th><th class="text-right">Net</th><th>Aksi</th></tr></thead><tbody>
+        ${list.map((p) => {
+          const st = getStudent(p.student_id);
+          const inv = db.invoices.find((i) => i.id === p.invoice_id);
+          return `<tr><td>${fmtDate(p.paid_at)}</td><td><strong>${esc(st?.full_name)}</strong><br/><small class="text-muted">${esc(getClass(st?.class_id)?.name)}/${st?.entry_year}</small></td><td>${esc(inv?.stage_label)}</td><td>${esc(p.method === 'manual_transfer' ? 'Manual' : p.method.toUpperCase())}</td><td class="text-right"><strong>${rupiah(p.net_amount)}</strong></td><td class="btn-row">${p.method === 'manual_transfer' ? `<button class="btn btn-sm btn-outline" data-tx-proof="${p.id}">Bukti</button>` : ''}<button class="btn btn-sm btn-outline-primary" data-kwt="${p.id}">Kuitansi</button></td></tr>`;
+        }).join('') || '<tr><td colspan="6" class="empty">Tidak ada transaksi.</td></tr>'}
+      </tbody></table></div>`;
+      body.querySelectorAll('[data-tx-proof]').forEach((b) => { b.onclick = () => showProofModal(db.payments.find((p) => p.id === Number(b.dataset.txProof)), false); });
+      body.querySelectorAll('[data-kwt]').forEach((b) => { b.onclick = () => printReceipt(db.payments.find((p) => p.id === Number(b.dataset.kwt))); });
+    } else if (ui.reportTab === 'arrears') {
+      const list = calcArrears(f);
+      const totTarget = list.reduce((a, i) => a + i.target_amount, 0);
+      const totPaid = list.reduce((a, i) => a + i.paid_amount, 0);
+      const totRem = list.reduce((a, i) => a + remaining(i), 0);
+      reportDoc = {
+        title: 'LAPORAN TUNGGAKAN PEMBAYARAN SISWA',
+        subtitle,
+        summary: [
+          ['Tagihan Menunggak', `${list.length} tagihan`],
+          ['Total Target', rupiah(totTarget)],
+          ['Sudah Masuk', rupiah(totPaid), 'success'],
+          ['Sisa Tunggakan', rupiah(totRem), 'danger'],
+        ],
+        columns: [
+          { label: 'No', align: 'center' }, { label: 'NIS' }, { label: 'Nama Siswa' },
+          { label: 'Kelas / Thn' }, { label: 'Tahap' },
+          { label: 'Target', align: 'right', type: 'money' },
+          { label: 'Masuk', align: 'right', type: 'money' },
+          { label: 'Sisa', align: 'right', type: 'money' },
+          { label: 'Tempo' }, { label: 'Telat (hr)', align: 'center' }, { label: 'Status' },
+        ],
+        rows: list.map((inv, i) => {
+          const st = getStudent(inv.student_id);
+          return [i + 1, st?.nis, st?.full_name, `${getClass(st?.class_id)?.name} (${st?.entry_year})`, inv.stage_label, inv.target_amount, inv.paid_amount, remaining(inv), fmtDate(inv.due_date), inv.days_overdue, statusLabel(inv.status)];
+        }),
+        totals: ['', '', '', '', 'TOTAL', totTarget, totPaid, totRem, '', '', ''],
+      };
+      body.innerHTML = `<div class="card table-wrap"><table class="data"><thead><tr><th>Siswa</th><th>Tahap</th><th>Tempo</th><th class="text-right">Sisa</th><th>Status</th></tr></thead><tbody>
+        ${list.map((inv) => {
+          const st = getStudent(inv.student_id);
+          return `<tr><td><strong>${esc(st?.full_name)}</strong><br/><small class="text-muted">${esc(getClass(st?.class_id)?.name)}/${st?.entry_year}</small></td><td>${esc(inv.stage_label)}</td><td>${fmtDate(inv.due_date)}<br/><small class="text-danger">${inv.days_overdue > 0 ? inv.days_overdue + ' hr' : ''}</small></td><td class="text-right"><strong>${rupiah(remaining(inv))}</strong></td><td>${badge(inv.status)}</td></tr>`;
+        }).join('') || '<tr><td colspan="5" class="empty">Tidak ada tunggakan.</td></tr>'}
+      </tbody></table></div>`;
+    } else if (ui.reportTab === 'stage-summary') {
+      const list = calcStageSummary(f);
+      reportDoc = {
+        title: 'REKAP PEMBAYARAN PER TAHAP & PHASE',
+        subtitle,
+        columns: [
+          { label: 'Jenis Pembayaran' }, { label: 'Tahap / Phase' }, { label: 'Jml Tagihan', align: 'center' },
+          { label: 'Total Target', align: 'right', type: 'money' },
+          { label: 'Total Masuk', align: 'right', type: 'money' },
+          { label: 'Total Sisa', align: 'right', type: 'money' },
+        ],
+        rows: list.map((r) => [r.payment_type, r.stage_label, r.count, r.target, r.paid, r.remaining]),
+        totals: ['TOTAL KESELURUHAN', '', list.reduce((a, r) => a + r.count, 0), list.reduce((a, r) => a + r.target, 0), list.reduce((a, r) => a + r.paid, 0), list.reduce((a, r) => a + r.remaining, 0)],
+      };
+      body.innerHTML = `<div class="card table-wrap"><table class="data"><thead><tr><th>Jenis</th><th>Tahap</th><th class="text-right">Target</th><th class="text-right">Masuk</th><th class="text-right">Sisa</th></tr></thead><tbody>
+        ${list.map((r) => `<tr><td>${esc(r.payment_type)}</td><td>${esc(r.stage_label)}</td><td class="text-right">${rupiah(r.target)}</td><td class="text-right text-success">${rupiah(r.paid)}</td><td class="text-right text-danger">${rupiah(r.remaining)}</td></tr>`).join('')}
+      </tbody></table></div>`;
+    } else {
+      const list = calcJobPlacements(f);
+      reportDoc = {
+        title: 'REKAP LENGKAP SISWA SUDAH DAPAT JOB (PENEMPATAN JEPANG)',
+        subtitle,
+        summary: [
+          ['Total Siswa Job', `${list.length} siswa`],
+          ['Pakai Dana Talang', `${list.filter((r) => r.placement?.uses_dana_talang).length} siswa`],
+          ['Total Masuk Job', rupiah(list.reduce((a, r) => a + r.job_paid, 0)), 'success'],
+          ['Sisa Tagihan Job', rupiah(list.reduce((a, r) => a + r.job_remaining, 0)), 'danger'],
+        ],
+        columns: [
+          { label: 'NIS' }, { label: 'Nama Siswa' }, { label: 'Kelas / Thn' },
+          { label: 'Perusahaan (Kaisha)' }, { label: 'Kumiai' }, { label: 'SO' },
+          { label: 'Lokasi Jepang' }, { label: 'Dana Talang' }, { label: 'Status COE' },
+          { label: 'Phase Bayar' },
+          { label: 'Bayar Job', align: 'right', type: 'money' },
+          { label: 'Sisa Job', align: 'right', type: 'money' },
+        ],
+        rows: list.map((r) => [r.nis, r.full_name, `${r.class_name} (${r.entry_year})`, r.placement?.company_name, r.placement?.kumiai_name, r.placement?.so_name, r.placement?.placement_location, r.placement?.uses_dana_talang ? `Ya (${r.placement.dana_talang_provider || '-'})` : 'Tidak', statusLabel(r.placement?.coe_status), `Phase ${r.highest_phase}`, r.job_paid, r.job_remaining]),
+        totals: ['', 'TOTAL', '', '', '', '', '', '', '', '', list.reduce((a, r) => a + r.job_paid, 0), list.reduce((a, r) => a + r.job_remaining, 0)],
+      };
+      body.innerHTML = list.map((r) => `
+        <div class="card">
+          <div class="item-head">
+            <div><div class="item-title">${esc(r.full_name)}</div><div class="item-meta">${esc(r.nis)} · ${esc(r.class_name)} (${r.entry_year})</div></div>
+            ${badge(r.placement?.coe_status || 'belum_diajukan')}
+          </div>
+          <div class="item-meta" style="margin-top:4px;">
+            Perusahaan: <strong>${esc(r.placement?.company_name || '-')}</strong> · Kumiai: <strong>${esc(r.placement?.kumiai_name || '-')}</strong><br/>
+            SO: <strong>${esc(r.placement?.so_name || '-')}</strong> · Lokasi: <strong>${esc(r.placement?.placement_location || '-')}</strong><br/>
+            Dana Talang: <strong>${r.placement?.uses_dana_talang ? `Ya (${esc(r.placement.dana_talang_provider || '-')})` : 'Tidak'}</strong>
+          </div>
+          <div class="item-meta" style="margin-top:6px;color:#1E3A8A;font-weight:700;">
+            Progress: Phase ${r.highest_phase} · Bayar Job ${rupiah(r.job_paid)} · Sisa ${rupiah(r.job_remaining)}
+          </div>
+        </div>
+      `).join('') || '<div class="card empty">Belum ada siswa penempatan job.</div>';
+    }
+
+    container.querySelector('#btn-export-xlsx').onclick = () => downloadExcelReport(`laporan-${ui.reportTab}-${ui.month}`, reportDoc);
+    container.querySelector('#btn-export-pdf').onclick = () => printPdfReport(reportDoc);
+  }
+
+  // ===================== AUDIT LOG (HASH-CHAIN IMMUTABLE) =====================
+  function renderAuditLogs(container) {
+    const check = verifyAuditChain();
+    container.innerHTML = `
+      <div class="card ${check.valid ? '' : 'card-danger'}">
+        <div class="item-head">
+          <div>
+            <div class="item-title">Audit Log Keuangan (Anti-Manipulasi)</div>
+            <div class="item-meta">Tidak ada fitur edit atau hapus. Setiap perubahan terikat rantai hash.</div>
+          </div>
+          <span class="badge ${check.valid ? 'b-lunas' : 'b-terlambat'}">
+            ${check.valid ? '✓ Integritas Valid' : '⚠ Hash Rusak'}
+          </span>
+        </div>
+      </div>
+
+      ${db.auditLogs.map((l) => `
+        <div class="card">
+          <div class="item-head">
+            <strong style="font-size:13px;">${esc(l.action)}</strong>
+            <span class="item-meta">${fmtDateTime(l.created_at)}</span>
+          </div>
+          <div class="item-meta">
+            Oleh: <strong>${esc(l.actor)}</strong> (${esc((l.role || 'system').toUpperCase())}) · Entitas: <code>${esc(l.entity)}</code><br/>
+            ${esc(l.reason || '')}<br/>
+            <span style="font-size:10px;color:#94A3B8;">hash: <code>${esc((l.hash || '').slice(0, 12))}</code> ← prev: <code>${esc((l.prev_hash || '').slice(0, 12))}</code></span>
+          </div>
+        </div>
+      `).join('')}
+    `;
+  }
+
+  // ===================== MAIN SHELL =====================
+  function render() {
+    if (!session) { renderLogin(); return; }
+
+    const pendingVerify = db.payments.filter((p) => p.method === 'manual_transfer' && p.status === 'pending').length;
+    const app = document.getElementById('app');
+
+    const pageTitles = {
+      home: ['Dashboard Keuangan', 'Ringkasan harian, target vs realisasi (minus), dan kontrol internal'],
+      students: ['Data Siswa & Tagihan', 'Kelola siswa, import CSV/Excel, dan data penempatan Jepang'],
+      verify: ['Verifikasi Transfer Manual', 'Alur bukti transfer siswa & persetujuan Sachou'],
+      reports: ['Laporan Keuangan', 'Unduh PDF resmi & Excel rapi dengan tanda tangan'],
+      audit: ['Audit Log Anti-Manipulasi', 'Riwayat aktivitas permanen berantai hash'],
+    };
+    const [pTitle, pSub] = pageTitles[ui.tab] || pageTitles.home;
+
+    app.innerHTML = `
+      <div class="app-shell">
+        <header class="topbar">
+          <div class="topbar-title">
+            <h1>${esc(pTitle)} <span class="mode-pill ${isSachou() ? '' : 'demo'}">${esc(roleLabel(session.user.role))}</span></h1>
+            <small>${esc(pSub)}</small>
+          </div>
+          <div class="topbar-actions">
+            <button class="icon-btn" id="btn-account" title="Ganti Password & Keamanan">🔑 Akun</button>
+            <button class="icon-btn" id="btn-install-top">📲 Pasang</button>
+            <button class="icon-btn" id="btn-logout">Keluar</button>
+          </div>
+        </header>
+
+        <main class="content" id="view-root"></main>
+
+        <nav class="bottom-nav" id="bottom-nav">
+          <div class="sidebar-brand">
+            <img src="${esc(CFG.logoPath)}" alt="TEC"/>
+            <div>
+              <strong>Tokyo Education Centre</strong>
+              <span>Sistem Keuangan LPK</span>
+            </div>
+          </div>
+          <button class="nav-item ${ui.tab === 'home' ? 'active' : ''}" data-t="home"><span class="nav-ico">📊</span>Dashboard</button>
+          <button class="nav-item ${ui.tab === 'students' ? 'active' : ''}" data-t="students"><span class="nav-ico">👥</span>Data Siswa</button>
+          <button class="nav-item ${ui.tab === 'verify' ? 'active' : ''}" data-t="verify"><span class="nav-ico">✅</span>Verifikasi Manual${pendingVerify ? `<span class="nav-dot">${pendingVerify}</span>` : ''}</button>
+          <button class="nav-item ${ui.tab === 'reports' ? 'active' : ''}" data-t="reports"><span class="nav-ico">📑</span>Laporan Keuangan</button>
+          <button class="nav-item ${ui.tab === 'audit' ? 'active' : ''}" data-t="audit"><span class="nav-ico">🛡️</span>Audit Log</button>
+          <div class="sidebar-user">
+            <strong>${esc(session.user.name)}</strong>
+            <small>${esc(session.user.email)}</small>
+          </div>
+        </nav>
+      </div>
+    `;
+
+    document.getElementById('btn-account').onclick = showAccountSettingsModal;
+    document.getElementById('btn-install-top').onclick = showInstallHelp;
+    document.getElementById('btn-logout').onclick = () => { saveSession(null); render(); };
+
+    const view = document.getElementById('view-root');
+    if (ui.tab === 'home') renderHome(view);
+    else if (ui.tab === 'students') {
+      if (ui.studentDetailId) renderStudentDetail(view, ui.studentDetailId);
+      else renderStudents(view);
+    } else if (ui.tab === 'verify') renderVerifyManual(view);
+    else if (ui.tab === 'reports') renderReports(view);
+    else renderAuditLogs(view);
+
+    document.querySelectorAll('#bottom-nav [data-t]').forEach((b) => {
+      b.onclick = () => { ui.tab = b.dataset.t; ui.studentDetailId = null; render(); };
+    });
+  }
+
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+  });
+
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    });
+  }
+
+  render();
+})();
