@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lpk-tec-pwa-v21-prod';
+const CACHE_NAME = 'lpk-tec-pwa-v22-prod';
 const ASSETS = [
   './',
   './index.html',
@@ -31,21 +31,19 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
-  // Jangan cache request API / non-GET
-  if (req.method !== 'GET' || req.url.includes('/api/v1/')) return;
+  // Jangan cache request API / Supabase / non-GET
+  if (req.method !== 'GET' || req.url.includes('/api/v1/') || req.url.includes('supabase.co')) return;
 
+  // Network-first agar HP/PWA selalu mengambil versi terbaru otomatis (fallback ke cache saat offline)
   event.respondWith(
-    caches.match(req).then((cached) => {
-      const fetchPromise = fetch(req)
-        .then((res) => {
-          if (res && res.status === 200 && res.type === 'basic') {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-          }
-          return res;
-        })
-        .catch(() => cached);
-      return cached || fetchPromise;
-    })
+    fetch(req)
+      .then((res) => {
+        if (res && res.status === 200 && res.type === 'basic') {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+        }
+        return res;
+      })
+      .catch(() => caches.match(req))
   );
 });

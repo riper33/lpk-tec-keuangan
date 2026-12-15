@@ -441,9 +441,9 @@
   function getCloudCfg() {
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem(CFG.storageKeyCloud || 'lpk_tec_prod_cloud_cfg_v1') || '{}'); } catch (_) {}
-    const url = (saved.url || CFG.supabaseUrl || '').trim().replace(/\/+$/, '');
-    const anonKey = (saved.anonKey || CFG.supabaseAnonKey || '').trim();
-    const stateId = (saved.stateId || CFG.supabaseStateId || 'lpk-tec-main').trim();
+    const url = (CFG.supabaseUrl || saved.url || '').trim().replace(/\/+$/, '');
+    const anonKey = (CFG.supabaseAnonKey || saved.anonKey || '').trim();
+    const stateId = (CFG.supabaseStateId || saved.stateId || 'lpk-tec-main').trim();
     return { url, anonKey, stateId };
   }
 
@@ -1241,62 +1241,35 @@
 
       ${isSachou() ? `
         <div style="margin-top:16px;padding-top:14px;border-top:1px solid #E2E8F0;">
-          <div style="font-weight:700;font-size:13.5px;margin-bottom:4px;">☁️ Database Online (Supabase Sync)</div>
-          <div class="item-meta" style="margin-bottom:8px;">
-            Status: <strong>${isCloudEnabled() ? (cloud.status === 'synced' ? '🟢 Tersinkron Online' : cloud.status === 'error' ? '🔴 Error: ' + esc(cloud.lastError || '') : '🟡 Menghubungkan...') : '⚪ Belum Dikonfigurasi (Mode Lokal Browser)'}</strong>
+          <div style="font-weight:700;font-size:13.5px;margin-bottom:4px;">☁️ Status Database Online</div>
+          <div style="padding:10px 12px;border-radius:10px;background:${cloud.status === 'synced' ? '#ECFDF5' : cloud.status === 'error' ? '#FEF2F2' : '#EFF6FF'};border:1px solid ${cloud.status === 'synced' ? '#A7F3D0' : cloud.status === 'error' ? '#FECACA' : '#BFDBFE'};font-size:12.5px;color:${cloud.status === 'synced' ? '#065F46' : cloud.status === 'error' ? '#991B1B' : '#1E3A8A'};">
+            <strong>${isCloudEnabled() ? (cloud.status === 'synced' ? '🟢 Tersinkron Otomatis ke Database Online' : cloud.status === 'error' ? '🔴 Gagal Sync: ' + esc(cloud.lastError || '') : '🟡 Menghubungkan...') : '⚪ Mode Lokal'}</strong>
+            <div style="font-size:11.5px;opacity:0.85;margin-top:2px;">Semua perangkat (HP &amp; Laptop Admin/Sachou) otomatis terhubung saat login tanpa perlu isi URL database.</div>
           </div>
-          <form id="cloud-cfg-form">
-            <div class="field"><label>Supabase Project URL</label><input id="cc-url" placeholder="https://xxxxxx.supabase.co" value="${esc(getCloudCfg().url)}"/></div>
-            <div class="field"><label>Supabase Anon Key</label><input id="cc-key" placeholder="eyJhbGciOi..." value="${esc(getCloudCfg().anonKey)}"/></div>
-            <div class="btn-row" style="gap:6px;flex-wrap:wrap;">
-              <button class="btn btn-primary btn-sm" type="submit" style="flex:2;">Simpan &amp; Sinkronkan</button>
-              ${isCloudEnabled() ? `<button class="btn btn-outline btn-sm" type="button" id="cc-sync-now">↻ Tarik</button><button class="btn btn-success btn-sm" type="button" id="cc-push-now">⬆ Push Semua</button><button class="btn btn-outline-danger btn-sm" type="button" id="cc-clear">Putus</button>` : ''}
+          ${isCloudEnabled() ? `
+            <div class="btn-row" style="gap:6px;margin-top:8px;">
+              <button class="btn btn-outline btn-sm" type="button" id="cc-sync-now" style="flex:1;">↻ Sinkron Sekarang</button>
+              <button class="btn btn-outline-primary btn-sm" type="button" id="cc-push-now" style="flex:1;">⬆ Upload Data Lokal</button>
             </div>
-          </form>
+          ` : ''}
         </div>
       ` : ''}
     `, (el) => {
-      const ccForm = el.querySelector('#cloud-cfg-form');
-      if (ccForm) {
-        ccForm.onsubmit = async (e) => {
-          e.preventDefault();
-          const url = el.querySelector('#cc-url').value.trim().replace(/\/+$/, '');
-          const anonKey = el.querySelector('#cc-key').value.trim();
-          if (!url || !anonKey) { toast('Isi URL dan Anon Key Supabase.', 'error'); return; }
-          localStorage.setItem(CFG.storageKeyCloud || 'lpk_tec_prod_cloud_cfg_v1', JSON.stringify({ url, anonKey, stateId: CFG.supabaseStateId || 'lpk-tec-main' }));
-          toast('Menghubungkan ke Database Online...', 'info');
-          const ok = await cloudPullState(false);
-          if (ok) {
-            toast('Berhasil terhubung & tersinkron ke Database Online!', 'success');
-            startCloudSyncLoop();
-            closeModal();
-            render();
-          }
-        };
-        const syncNow = el.querySelector('#cc-sync-now');
-        if (syncNow) syncNow.onclick = async () => {
-          const ok = await cloudPullState(false);
-          if (ok) { toast('Sinkronisasi online berhasil!', 'success'); render(); }
-        };
-        const pushNow = el.querySelector('#cc-push-now');
-        if (pushNow) pushNow.onclick = async () => {
-          if (!confirm(`Upload seluruh data lokal (${db.students.length} siswa, ${db.invoices.length} tagihan, ${db.payments.length} pembayaran, ${db.auditLogs.length} audit log) ke Supabase sekarang?`)) return;
-          const ok = await cloudPushState(true);
-          if (ok) {
-            toast(`Berhasil upload semua data ke Supabase (${db.students.length} siswa, ${db.payments.length} transaksi)!`, 'success');
-            render();
-          }
-        };
-        const clearBtn = el.querySelector('#cc-clear');
-        if (clearBtn) clearBtn.onclick = () => {
-          if (!confirm('Putuskan koneksi Database Online dan kembali ke mode lokal browser?')) return;
-          localStorage.removeItem(CFG.storageKeyCloud || 'lpk_tec_prod_cloud_cfg_v1');
-          startCloudSyncLoop();
-          toast('Koneksi DB online diputus.', 'info');
+      const syncNow = el.querySelector('#cc-sync-now');
+      if (syncNow) syncNow.onclick = async () => {
+        const ok = await cloudPullState(false);
+        if (ok) { toast('Sinkronisasi online berhasil!', 'success'); closeModal(); render(); }
+      };
+      const pushNow = el.querySelector('#cc-push-now');
+      if (pushNow) pushNow.onclick = async () => {
+        if (!confirm(`Upload seluruh data lokal (${db.students.length} siswa, ${db.invoices.length} tagihan, ${db.payments.length} pembayaran, ${db.auditLogs.length} audit log) ke server online sekarang?`)) return;
+        const ok = await cloudPushState(true);
+        if (ok) {
+          toast(`Berhasil upload semua data ke server online (${db.students.length} siswa, ${db.payments.length} transaksi)!`, 'success');
           closeModal();
           render();
-        };
-      }
+        }
+      };
       el.querySelector('[data-close]').onclick = closeModal;
       el.querySelector('#chg-pass-form').onsubmit = async (e) => {
         e.preventDefault();
