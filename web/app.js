@@ -3456,8 +3456,10 @@
         <div style="margin-top:8px;padding:7px 10px;border-radius:8px;background:${onlineActive && cloud.status === 'synced' ? '#ECFDF5' : '#EFF6FF'};border:1px solid ${onlineActive && cloud.status === 'synced' ? '#A7F3D0' : '#BFDBFE'};font-size:11.5px;color:${onlineActive && cloud.status === 'synced' ? '#065F46' : '#1E3A8A'};display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
           <span>
             ${onlineActive
-              ? (cloud.status === 'synced' ? `🟢 <strong>DB Online Tersinkron</strong> (${cloud.lastSyncAt ? fmtDateTime(cloud.lastSyncAt) : 'baru saja'}) — aktivitas Admin &amp; Sachou dari semua perangkat tergabung di sini.` : cloud.status === 'error' ? `🔴 <strong>Sync Error:</strong> ${esc(cloud.lastError || '')}` : '🟡 <strong>Menyinkronkan ke DB Online...</strong>')
-              : `🔄 <strong>Mode Lokal (Multi-Tab Sync Aktif).</strong> Untuk sinkron 1 Audit Log antar HP &amp; Laptop, Sachou dapat mengisi konfigurasi Supabase di menu <strong>🔑 Akun → Database Online</strong>.`}
+              ? (cloud.status === 'synced' ? `🟢 <strong>DB Online Tersinkron Otomatis</strong> (${cloud.lastSyncAt ? fmtDateTime(cloud.lastSyncAt) : 'baru saja'}) — semua perubahan Admin &amp; Sachou langsung tergabung di sini.` : cloud.status === 'error' ? `🔴 <strong>Sync Error:</strong> ${esc(cloud.lastError || '')}` : '🟡 <strong>Menyinkronkan ke DB Online...</strong>')
+              : (isSachou()
+                  ? `🔄 <strong>Mode Lokal (Multi-Tab Sync Aktif).</strong> Agar semua HP &amp; Laptop otomatis tersinkron tanpa setting manual, tanam URL &amp; Key Supabase di <code>config.js</code> atau atur sementara di <strong>🔑 Akun → Database Online</strong>.`
+                  : `🔄 <strong>Status Sinkronisasi:</strong> Menunggu konfigurasi database pusat oleh <strong>Sachou</strong>.`)}
           </span>
           ${onlineActive ? `<button class="btn btn-sm btn-outline" id="btn-audit-sync">↻ Sync</button>` : ''}
         </div>
