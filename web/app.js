@@ -126,6 +126,210 @@
   };
 
   let db = loadState();
+
+  function loadTecExcelIntoDb(replaceExisting = false) {
+    const excel = window.LPK_TEC_EXCEL_DATA;
+    if (!excel) return { students: 0, payments: 0, totalPaid: 0 };
+
+    if (replaceExisting) {
+      db.classes = [];
+      db.students = [];
+      db.invoices = [];
+      db.payments = [];
+    }
+
+    const ensureClass = (name, year = 2026) => {
+      let c = db.classes.find((x) => x.name.toLowerCase() === name.toLowerCase());
+      if (!c) {
+        c = { id: nextId(db.classes), name, entry_year: year };
+        db.classes.push(c);
+      }
+      return c;
+    };
+
+    let addedStudents = 0;
+    let addedPayments = 0;
+    let totalPaid = 0;
+    const defaultDate = '2026-12-15';
+    const stageLabels = ['Daftar Awal', 'Bulan ke-1', 'Bulan ke-2', 'Bulan ke-3', 'Bulan ke-4'];
+
+    for (const row of excel.pembayaran) {
+      const [no, fullName, dAwal, b1, b2, b3, b4, isLunas, className] = row;
+      const cls = ensureClass(className || 'Reguler', 2026);
+      const amounts = [dAwal, b1, b2, b3, b4];
+      const paidSum = amounts.reduce((a, v) => a + Number(v || 0), 0);
+      const targetAmt = isLunas ? paidSum : Math.max(5000000, paidSum);
+
+      let st = db.students.find((s) => s.full_name.trim().toLowerCase() === fullName.trim().toLowerCase());
+      if (!st) {
+        const sid = nextId(db.students);
+        st = {
+          id: sid,
+          nis: `TEC-${String(no).padStart(3, '0')}`,
+          full_name: fullName.trim(),
+          phone: '',
+          class_id: cls.id,
+          entry_year: cls.entry_year,
+          status: 'aktif',
+          qr_token: uuid(),
+          placement: null,
+        };
+        db.students.push(st);
+        addedStudents++;
+      }
+
+      const invId = nextId(db.invoices);
+      const inv = {
+        id: invId,
+        invoice_number: `INV-TEC-${String(no).padStart(4, '0')}`,
+        student_id: st.id,
+        payment_type: 'pembelajaran',
+        stage_number: 1,
+        stage_label: 'Biaya Pembelajaran (Excel)',
+        base_amount: targetAmt,
+        discount_amount: 0,
+        target_amount: targetAmt,
+        paid_amount: paidSum,
+        due_date: defaultDate,
+        status: isLunas || paidSum >= targetAmt ? 'lunas' : (paidSum > 0 ? 'sebagian' : 'belum_bayar'),
+      };
+      db.invoices.push(inv);
+
+      amounts.forEach((amt, idx) => {
+        const val = Number(amt || 0);
+        if (val <= 0) return;
+        const pid = nextId(db.payments);
+        db.payments.push({
+          id: pid,
+          payment_number: `PAY-TEC-${String(pid).padStart(6, '0')}`,
+          order_id: `EXCEL-P-${no}-S${idx}`,
+          invoice_id: inv.id,
+          student_id: st.id,
+          method: 'manual_transfer',
+          channel: 'rekap_excel',
+          gross_amount: val,
+          gateway_fee: 0,
+          net_amount: val,
+          status: 'paid',
+          paid_at: `${defaultDate}T12:00:00+07:00`,
+          transfer_date: defaultDate,
+          sender_bank_or_wallet: 'Rekap Excel',
+          sender_account_name: st.full_name,
+          reference_number: `XLS-${no}-${idx}`,
+          notes: `${stageLabels[idx]} (Import Excel)`,
+          proof_label: 'rekap-excel-tec',
+          proof_data_url: null,
+          receipt_number: `KWT/TEC/2026/${String(pid).padStart(5, '0')}`,
+          verification_code: uuid(),
+          input_by: 'Import Excel',
+          verified_by: 'Sachou (Rekap Excel)',
+        });
+        addedPayments++;
+        totalPaid += val;
+      });
+    }
+
+    // Matching Job sheet
+    for (let i = 0; i < excel.matchingJob.length; i++) {
+      const [rawName, awal, pasca, piutang, ket] = excel.matchingJob[i];
+      const nameClean = rawName.trim();
+      let st = db.students.find((s) => s.full_name.trim().toLowerCase() === nameClean.toLowerCase());
+      if (!st) {
+        const cls = ensureClass('Matching Job', 2026);
+        st = {
+          id: nextId(db.students),
+          nis: `TEC-JOB-${String(i + 1).padStart(3, '0')}`,
+          full_name: nameClean,
+          phone: '',
+          class_id: cls.id,
+          entry_year: 2026,
+          status: 'dapat_job',
+          qr_token: uuid(),
+          placement: null,
+        };
+        db.students.push(st);
+        addedStudents++;
+      } else {
+        st.status = 'dapat_job';
+      }
+      st.placement = st.placement || {
+        company_name: ket || 'Matching Job',
+        kumiai_name: '-',
+        so_name: 'LPK Tokyo Education Centre',
+        placement_location: 'Jepang',
+        uses_dana_talang: false,
+        dana_talang_provider: null,
+        dana_talang_amount: null,
+        coe_status: 'proses',
+        coe_issued_at: null,
+      };
+
+      const jobPaid = Number(awal || 0) + Number(pasca || 0);
+      const jobTarget = jobPaid + Number(piutang || 0);
+      if (jobTarget > 0) {
+        const invId = nextId(db.invoices);
+        const inv = {
+          id: invId,
+          invoice_number: `INV-JOB-${String(i + 1).padStart(4, '0')}`,
+          student_id: st.id,
+          payment_type: 'job',
+          stage_number: 1,
+          stage_label: 'Biaya Job / Matching Job',
+          base_amount: jobTarget,
+          discount_amount: 0,
+          target_amount: jobTarget,
+          paid_amount: jobPaid,
+          due_date: defaultDate,
+          status: jobPaid >= jobTarget ? 'lunas' : (jobPaid > 0 ? 'sebagian' : 'belum_bayar'),
+          notes: ket || '',
+        };
+        db.invoices.push(inv);
+
+        if (awal > 0) {
+          const pid = nextId(db.payments);
+          db.payments.push({
+            id: pid, payment_number: `PAY-JOB-${String(pid).padStart(6, '0')}`, order_id: `EXCEL-JOB-${i + 1}-1`,
+            invoice_id: inv.id, student_id: st.id, method: 'manual_transfer', channel: 'rekap_excel',
+            gross_amount: awal, gateway_fee: 0, net_amount: awal, status: 'paid',
+            paid_at: `${defaultDate}T12:00:00+07:00`, transfer_date: defaultDate,
+            sender_bank_or_wallet: 'Rekap Excel', sender_account_name: st.full_name,
+            reference_number: `XLS-JOB-${i + 1}-A`, notes: `Pendaftaran Awal Job — ${ket}`,
+            proof_label: 'rekap-excel-job', proof_data_url: null,
+            receipt_number: `KWT/TEC/JOB/${String(pid).padStart(5, '0')}`, verification_code: uuid(),
+            input_by: 'Import Excel', verified_by: 'Sachou (Rekap Excel)',
+          });
+          addedPayments++;
+          totalPaid += awal;
+        }
+        if (pasca > 0) {
+          const pid = nextId(db.payments);
+          db.payments.push({
+            id: pid, payment_number: `PAY-JOB-${String(pid).padStart(6, '0')}`, order_id: `EXCEL-JOB-${i + 1}-2`,
+            invoice_id: inv.id, student_id: st.id, method: 'manual_transfer', channel: 'rekap_excel',
+            gross_amount: pasca, gateway_fee: 0, net_amount: pasca, status: 'paid',
+            paid_at: `${defaultDate}T12:00:00+07:00`, transfer_date: defaultDate,
+            sender_bank_or_wallet: 'Rekap Excel', sender_account_name: st.full_name,
+            reference_number: `XLS-JOB-${i + 1}-B`, notes: `Setelah Lulus Matching Job — ${ket}`,
+            proof_label: 'rekap-excel-job', proof_data_url: null,
+            receipt_number: `KWT/TEC/JOB/${String(pid).padStart(5, '0')}`, verification_code: uuid(),
+            input_by: 'Import Excel', verified_by: 'Sachou (Rekap Excel)',
+          });
+          addedPayments++;
+          totalPaid += pasca;
+        }
+      }
+    }
+
+    addAudit('excel.imported', 'LPK Tokyo Excel', `Import ${addedStudents} siswa & ${addedPayments} transaksi (${rupiah(totalPaid)}) dari Excel`);
+    saveState();
+    return { students: addedStudents, payments: addedPayments, totalPaid };
+  }
+
+  // Otomatis muat rekap Excel sekali bila database masih kosong
+  if (db.students.length === 0 && window.LPK_TEC_EXCEL_DATA) {
+    loadTecExcelIntoDb(true);
+  }
+
   ensureAuditChain();
   const saveState = () => localStorage.setItem(CFG.storageKeyState, JSON.stringify(db));
 
@@ -1399,6 +1603,7 @@
         <div class="item-head" style="margin-bottom:10px;flex-wrap:wrap;gap:8px;">
           <strong style="font-size:15.5px;">Data Siswa (${list.length})</strong>
           <div class="btn-row">
+            ${isSachou() ? `<button class="btn btn-sm btn-success" id="btn-sync-excel" title="Muat ulang data Excel 286 siswa & Matching Job">📊 Muat Data Excel</button>` : ''}
             <button class="btn btn-sm btn-outline" id="btn-scan-qr-inline" title="Opsional: jika kartu QR dicetak">📷 Scan QR</button>
             <button class="btn btn-sm btn-outline-primary" id="btn-import-students">📥 Import CSV / Excel</button>
             <button class="btn btn-sm btn-primary" id="btn-add-student">+ Tambah Siswa</button>
@@ -1447,6 +1652,17 @@
     container.querySelector('#btn-add-student').onclick = showAddStudentModal;
     container.querySelector('#btn-import-students').onclick = showImportStudentsModal;
     container.querySelector('#btn-scan-qr-inline').onclick = showQrScannerModal;
+    const syncBtn = container.querySelector('#btn-sync-excel');
+    if (syncBtn) {
+      syncBtn.onclick = () => {
+        if (!requireSachou('Muat Ulang Data Excel')) return;
+        const ok = confirm('Muat ulang seluruh data dari Excel LPK Tokyo (286 siswa + 9 Matching Job)? Data lokal sebelumnya akan diganti dengan data Excel ini.');
+        if (!ok) return;
+        const res = loadTecExcelIntoDb(true);
+        toast(`Berhasil memuat ${res.students} siswa & ${res.payments} pembayaran (${rupiah(res.totalPaid)})!`, 'success');
+        render();
+      };
+    }
   }
 
   // ===================== IMPORT DATA SISWA (CSV / COPY-PASTE EXCEL) =====================

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lpk-tec-pwa-v8-prod';
+const CACHE_NAME = 'lpk-tec-pwa-v9-prod';
 const ASSETS = [
   './',
   './index.html',
@@ -6,6 +6,7 @@ const ASSETS = [
   './config.js',
   './qr.js',
   './demo-data.js',
+  './tec-excel-data.js',
   './app.js',
   './manifest.json',
   './icons/logo-tec.jpg',
