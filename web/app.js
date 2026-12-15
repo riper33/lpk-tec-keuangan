@@ -489,6 +489,8 @@
           localStorage.setItem(CFG.storageKeyState, JSON.stringify(db));
           // Tarik juga audit_logs terpusat agar Sachou melihat seluruh aksi Admin & Sachou
           await cloudPullAuditLogs();
+          // Jika tabel relasional tersedia di Supabase, sinkronkan editan langsung dari Table Editor
+          await cloudPullRelationalTables();
           cloud.status = 'synced';
           cloud.lastSyncAt = new Date().toISOString();
           cloud.lastError = null;
@@ -570,11 +572,136 @@
       cloud.status = 'synced';
       cloud.lastSyncAt = new Date().toISOString();
       cloud.lastError = null;
+      // Sinkronkan juga ke tabel relasional agar bisa dilihat & diedit langsung di Supabase Table Editor
+      cloudPushRelationalTables().catch(() => {});
       return true;
     } catch (err) {
       cloud.status = 'error';
       cloud.lastError = String(err?.message || err);
       if (force) toast(`Gagal menyimpan ke DB online: ${cloud.lastError}`, 'error');
+      return false;
+    }
+  }
+
+  async function cloudUpsertTable(table, rows, conflictCol = 'id') {
+    if (!isCloudEnabled() || !Array.isArray(rows) || !rows.length) return true;
+    const { url } = getCloudCfg();
+    const chunkSize = 200;
+    for (let i = 0; i < rows.length; i += chunkSize) {
+      const chunk = rows.slice(i, i + chunkSize);
+      const res = await fetch(`${url}/rest/v1/${table}?on_conflict=${encodeURIComponent(conflictCol)}`, {
+        method: 'POST',
+        headers: cloudHeaders({ Prefer: 'resolution=merge-duplicates,return=minimal' }),
+        body: JSON.stringify(chunk),
+      });
+      if (!res.ok) return false;
+    }
+    return true;
+  }
+
+  async function cloudPushRelationalTables() {
+    if (!isCloudEnabled()) return false;
+    const nowIso = new Date().toISOString();
+    const classRows = db.classes.map((c) => ({
+      id: c.id, name: c.name, entry_year: Number(c.entry_year || 2026), updated_at: nowIso,
+    }));
+    const okCls = await cloudUpsertTable('classes', classRows, 'id');
+    if (!okCls) return false; // Tabel relasional belum dibuat di Supabase — lewati dengan aman
+
+    const studentRows = db.students.map((s) => ({
+      id: s.id, nis: s.nis || '', full_name: s.full_name || '', phone: s.phone || '',
+      class_id: s.class_id || null, entry_month: s.entry_month || null, entry_year: Number(s.entry_year || 2026),
+      status: s.status || 'aktif', deleted_at: s.deleted_at || null, deleted_reason: s.deleted_reason || null, updated_at: nowIso,
+    }));
+    await cloudUpsertTable('students', studentRows, 'id');
+
+    const invoiceRows = db.invoices.map((i) => ({
+      id: i.id, invoice_number: i.invoice_number || '', student_id: i.student_id || null,
+      payment_type: i.payment_type || 'pembelajaran', stage_number: Number(i.stage_number || 1),
+      stage_label: i.stage_label || '', base_amount: Number(i.base_amount || 0),
+      discount_amount: Number(i.discount_amount || 0), target_amount: Number(i.target_amount || 0),
+      paid_amount: Number(i.paid_amount || 0), due_date: i.due_date || null, status: i.status || 'belum_bayar',
+      cancelled_reason: i.cancelled_reason || null, updated_at: nowIso,
+    }));
+    await cloudUpsertTable('invoices', invoiceRows, 'id');
+
+    const paymentRows = db.payments.map((p) => ({
+      id: p.id, payment_number: p.payment_number || '', order_id: p.order_id || null,
+      invoice_id: p.invoice_id || null, student_id: p.student_id || null,
+      method: p.method || 'manual_transfer', channel: p.channel || null,
+      gross_amount: Number(p.gross_amount || 0), gateway_fee: Number(p.gateway_fee || 0), net_amount: Number(p.net_amount || 0),
+      status: p.status || 'pending', paid_at: p.paid_at || null, transfer_date: p.transfer_date || null,
+      sender_bank_or_wallet: p.sender_bank_or_wallet || null, sender_account_name: p.sender_account_name || null,
+      reference_number: p.reference_number || null, notes: p.notes || null,
+      receipt_number: p.receipt_number || null, input_by: p.input_by || null, verified_by: p.verified_by || null, updated_at: nowIso,
+    }));
+    await cloudUpsertTable('payments', paymentRows, 'id');
+
+    const targetRows = Object.entries(db.monthlyTargets || {}).map(([month, amt]) => ({
+      month, target_amount: Number(amt || 0), updated_at: nowIso,
+    }));
+    if (targetRows.length) await cloudUpsertTable('monthly_targets', targetRows, 'month');
+
+    if (db.waReminderSchedule) {
+      await cloudUpsertTable('app_settings', [{ key: 'wa_reminder_schedule', value: db.waReminderSchedule, updated_at: nowIso }], 'key');
+    }
+    return true;
+  }
+
+  async function cloudPullRelationalTables() {
+    if (!isCloudEnabled()) return false;
+    const { url } = getCloudCfg();
+    try {
+      const fetchTable = async (t) => {
+        const res = await fetch(`${url}/rest/v1/${t}?select=*&limit=2000`, { method: 'GET', headers: cloudHeaders() });
+        if (!res.ok) return null;
+        return res.json();
+      };
+      const [classes, students, invoices, payments, targets] = await Promise.all([
+        fetchTable('classes'), fetchTable('students'), fetchTable('invoices'), fetchTable('payments'), fetchTable('monthly_targets'),
+      ]);
+      if (!Array.isArray(students) || !students.length) return false;
+      if (Array.isArray(classes) && classes.length) db.classes = classes.map((c) => ({ id: c.id, name: c.name, entry_year: c.entry_year }));
+      const oldStMap = new Map(db.students.map((s) => [s.id, s]));
+      db.students = students.map((s) => {
+        const prev = oldStMap.get(s.id) || {};
+        return {
+          ...prev, id: s.id, nis: s.nis, full_name: s.full_name, phone: s.phone || '',
+          class_id: s.class_id, entry_month: s.entry_month, entry_year: s.entry_year,
+          status: s.status, deleted_at: s.deleted_at || undefined, deleted_reason: s.deleted_reason || undefined,
+        };
+      });
+      if (Array.isArray(invoices) && invoices.length) {
+        const oldInvMap = new Map(db.invoices.map((i) => [i.id, i]));
+        db.invoices = invoices.map((i) => ({
+          ...(oldInvMap.get(i.id) || {}),
+          id: i.id, invoice_number: i.invoice_number, student_id: i.student_id,
+          payment_type: i.payment_type, stage_number: i.stage_number, stage_label: i.stage_label,
+          base_amount: Number(i.base_amount), discount_amount: Number(i.discount_amount),
+          target_amount: Number(i.target_amount), paid_amount: Number(i.paid_amount),
+          due_date: i.due_date, status: i.status, cancelled_reason: i.cancelled_reason || undefined,
+        }));
+      }
+      if (Array.isArray(payments) && payments.length) {
+        const oldPayMap = new Map(db.payments.map((p) => [p.id, p]));
+        db.payments = payments.map((p) => ({
+          ...(oldPayMap.get(p.id) || {}),
+          id: p.id, payment_number: p.payment_number, order_id: p.order_id,
+          invoice_id: p.invoice_id, student_id: p.student_id, method: p.method, channel: p.channel,
+          gross_amount: Number(p.gross_amount), gateway_fee: Number(p.gateway_fee), net_amount: Number(p.net_amount),
+          status: p.status, paid_at: p.paid_at, transfer_date: p.transfer_date,
+          sender_bank_or_wallet: p.sender_bank_or_wallet, sender_account_name: p.sender_account_name,
+          reference_number: p.reference_number, notes: p.notes, receipt_number: p.receipt_number,
+          input_by: p.input_by, verified_by: p.verified_by,
+        }));
+      }
+      if (Array.isArray(targets)) {
+        db.monthlyTargets = db.monthlyTargets || {};
+        targets.forEach((t) => { db.monthlyTargets[t.month] = Number(t.target_amount); });
+      }
+      localStorage.setItem(CFG.storageKeyState, JSON.stringify(db));
+      return true;
+    } catch (_) {
       return false;
     }
   }
@@ -750,10 +877,11 @@
     const paid = db.payments
       .filter((p) => p.invoice_id === inv.id && p.status === 'paid')
       .reduce((acc, p) => acc + p.gross_amount, 0);
-    const hasPending = db.payments.some((p) => p.invoice_id === inv.id && p.status === 'pending');
+    // Hanya transfer manual yang memunculkan status "Menunggu Sachou" (harus di-ACC di Verifikasi Manual).
+    const hasPendingManual = db.payments.some((p) => p.invoice_id === inv.id && p.method === 'manual_transfer' && p.status === 'pending');
     inv.paid_amount = Math.min(paid, inv.target_amount);
     if (inv.paid_amount >= inv.target_amount) inv.status = 'lunas';
-    else if (hasPending) inv.status = 'menunggu';
+    else if (hasPendingManual) inv.status = 'menunggu';
     else if (inv.paid_amount > 0) inv.status = 'sebagian';
     else if (inv.due_date && inv.due_date < new Date().toISOString().slice(0, 10)) inv.status = 'terlambat';
     else inv.status = 'belum_bayar';
@@ -2125,6 +2253,7 @@
 
   function renderVerifyManual(container) {
     const pendingItems = db.payments.filter((p) => p.method === 'manual_transfer' && p.status === 'pending');
+    const pendingGatewayItems = db.payments.filter((p) => p.method !== 'manual_transfer' && p.status === 'pending');
     const historyItems = db.payments.filter((p) => p.method === 'manual_transfer' && p.status !== 'pending').sort((a, b) => b.id - a.id);
 
     container.innerHTML = `
@@ -2135,6 +2264,18 @@
           <button class="btn btn-sm btn-primary" id="btn-new-manual">+ Input Transfer Manual</button>
         </div>
       </div>
+
+      ${pendingGatewayItems.length ? `
+        <div class="card" style="background:#FFFBEB;border-color:#FCD34D;">
+          <div class="item-title" style="font-size:13.5px;color:#92400E;margin-bottom:6px;">⏳ Pembayaran QRIS / VA DOKU Belum Dibayar (${pendingGatewayItems.length})</div>
+          <div class="item-meta" style="margin-bottom:8px;">Transaksi di bawah ini dibuat lewat QRIS / VA DOKU dan menunggu pembayaran siswa (bukan bukti transfer manual).</div>
+          ${pendingGatewayItems.map((p) => {
+            const st = getStudent(p.student_id);
+            const inv = db.invoices.find((i) => i.id === p.invoice_id);
+            return `<div class="pay-mini-row"><span><strong>${esc(st?.full_name || '-')}</strong> · ${esc(inv?.stage_label || '-')} · ${rupiah(p.gross_amount)}</span><span class="badge b-sebagian">${esc(p.method.toUpperCase())}</span></div>`;
+          }).join('')}
+        </div>
+      ` : ''}
 
       ${!isSachou() ? `
         <div class="card" style="background:#EFF6FF;border-color:#BFDBFE;">
@@ -3254,9 +3395,18 @@
         rows: mv.shortfall.map((r, i) => [i + 1, r.nis, r.full_name, `${r.class_name} (${r.entry_year})`, r.stage_label, r.target_amount, r.paid_amount, r.shortfall_amount, fmtDate(r.due_date), statusLabel(r.status)]),
         totals: ['', '', '', '', 'TOTAL MINUS', mv.shortfall.reduce((a, r) => a + r.target_amount, 0), mv.shortfall.reduce((a, r) => a + r.paid_amount, 0), mv.shortfall.reduce((a, r) => a + r.shortfall_amount, 0), '', ''],
       };
+      const eligibleRows = mv.shortfall.filter((r) => r.status !== 'menunggu');
+      const skippedPendingCount = mv.shortfall.length - eligibleRows.length;
       body.innerHTML = `
         ${varianceCardHtml(mv, false)}
-        <div class="section-title"><span>Daftar Siswa Penyumbang Minus (${mv.shortfall.length})</span></div>
+        <div class="section-title" style="flex-wrap:wrap;gap:8px;">
+          <span>Daftar Siswa Penyumbang Minus (${mv.shortfall.length})</span>
+          <div class="btn-row">
+            <button class="btn btn-sm btn-outline-primary" id="btn-wa-schedule">⏰ Jadwal Otomatis${db.waReminderSchedule?.enabled ? ` (Tgl ${db.waReminderSchedule.day})` : ''}</button>
+            <button class="btn btn-sm btn-success" id="btn-wa-bulk">📲 Kirim WA Sekaligus (${eligibleRows.length})</button>
+          </div>
+        </div>
+        ${skippedPendingCount > 0 ? `<div class="card" style="background:#EFF6FF;border-color:#BFDBFE;padding:8px 12px;margin-bottom:10px;font-size:12px;color:#1E3A8A;">ℹ️ <strong>${skippedPendingCount} siswa</strong> berstatus <em>Menunggu Sachou</em> otomatis dikecualikan dari penagihan WA massal &amp; jadwal otomatis.</div>` : ''}
         ${mv.shortfall.map((r) => `
           <div class="card">
             <div class="item-head">
@@ -3265,11 +3415,17 @@
             </div>
             <div class="item-meta">Target ${rupiah(r.target_amount)} · Masuk ${rupiah(r.paid_amount)} · <strong class="text-danger">Minus ${rupiah(r.shortfall_amount)}</strong></div>
             <div class="btn-row" style="margin-top:8px;">
-              <button class="btn btn-sm btn-success" data-rep-wa-inv="${r.invoice_id}" data-rep-wa-st="${r.student_id}">📲 Tagih via WA</button>
+              ${r.status === 'menunggu'
+                ? `<span class="badge b-menunggu">🔒 Pending Sachou (dikecualikan dari WA massal)</span>`
+                : `<button class="btn btn-sm btn-success" data-rep-wa-inv="${r.invoice_id}" data-rep-wa-st="${r.student_id}">📲 Tagih via WA</button>`}
             </div>
           </div>
         `).join('') || '<div class="card empty">Tidak ada minus di bulan ini!</div>'}
       `;
+      const waBulkBtn = body.querySelector('#btn-wa-bulk');
+      if (waBulkBtn) waBulkBtn.onclick = () => showWaBulkQueueModal(eligibleRows);
+      const waSchedBtn = body.querySelector('#btn-wa-schedule');
+      if (waSchedBtn) waSchedBtn.onclick = () => showWaScheduleModal();
       body.querySelectorAll('[data-rep-wa-inv]').forEach((b) => {
         b.onclick = () => {
           const st = getStudent(Number(b.dataset.repWaSt));
@@ -3409,6 +3565,140 @@
 
     container.querySelector('#btn-export-xlsx').onclick = () => downloadExcelReport(`laporan-${ui.reportTab}-${ui.month}`, reportDoc);
     container.querySelector('#btn-export-pdf').onclick = () => printPdfReport(reportDoc);
+  }
+
+  function showWaBulkQueueModal(eligibleRows) {
+    const withPhone = eligibleRows.filter((r) => r.phone && String(r.phone).replace(/\D/g, '').length >= 8);
+    const noPhone = eligibleRows.filter((r) => !withPhone.includes(r));
+    const defaultTpl = db.waReminderSchedule?.template || `Assalamu'alaikum / Halo *{nama}* ({kelas}),\n\nPengingat pembayaran dari *${CFG.companyName}*:\n• Tagihan: {tahap}\n• Target: {target}\n• Sudah masuk: {masuk}\n• *Kekurangan: {sisa}*\n• Jatuh tempo: {tempo}\n\nMohon kirim bukti transfer ke WhatsApp ini jika sudah membayar. Terima kasih.`;
+    let queueIdx = 0;
+
+    const formatMsg = (tpl, r) => tpl
+      .replaceAll('{nama}', r.full_name)
+      .replaceAll('{kelas}', `${r.class_name} (${r.entry_year})`)
+      .replaceAll('{tahap}', r.stage_label)
+      .replaceAll('{target}', rupiah(r.target_amount))
+      .replaceAll('{masuk}', rupiah(r.paid_amount))
+      .replaceAll('{sisa}', rupiah(r.shortfall_amount))
+      .replaceAll('{tempo}', fmtDate(r.due_date));
+
+    openModal(`
+      <div class="modal-header">
+        <h3>📲 Kirim WA Sekaligus (Antrian)</h3>
+        <button class="btn btn-sm btn-outline" data-close>Tutup</button>
+      </div>
+      <div class="card" style="background:#ECFDF5;border-color:#A7F3D0;padding:9px 12px;margin-bottom:10px;font-size:12px;color:#065F46;">
+        Otomatis <strong>mengecualikan siswa berstatus Menunggu Sachou</strong>.<br/>
+        • Siap dikirim (ada no. WA): <strong>${withPhone.length} siswa</strong><br/>
+        • Belum ada no. WA: <strong>${noPhone.length} siswa</strong>
+      </div>
+      <div class="field">
+        <label>Template Pesan Otomatis</label>
+        <textarea id="wbq-tpl" rows="6" style="font-size:12px;">${esc(defaultTpl)}</textarea>
+        <small>Variabel: <code>{nama}</code> <code>{kelas}</code> <code>{tahap}</code> <code>{target}</code> <code>{masuk}</code> <code>{sisa}</code> <code>{tempo}</code></small>
+      </div>
+      <div class="btn-row" style="gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+        <button class="btn btn-outline" id="wbq-copy-all" style="flex:1;">📋 Salin Semua Pesan</button>
+        <button class="btn btn-success" id="wbq-next" style="flex:2;" ${withPhone.length ? '' : 'disabled'}>${withPhone.length ? `📲 Kirim Berikutnya (1/${withPhone.length})` : 'Belum Ada No. WA Terisi'}</button>
+      </div>
+      <div class="import-preview" style="max-height:200px;padding:4px;">
+        <table class="data"><tbody>
+          ${eligibleRows.map((r, i) => `
+            <tr>
+              <td style="width:28px;">${i + 1}</td>
+              <td><strong>${esc(r.full_name)}</strong><br/><small class="text-muted">${esc(r.phone || 'Belum ada no. WA')} · Minus ${rupiah(r.shortfall_amount)}</small></td>
+              <td class="text-right">${r.phone ? `<button class="btn btn-sm btn-outline-primary" data-wbq-one="${i}">Kirim</button>` : `<span class="badge b-batal">No. WA -</span>`}</td>
+            </tr>
+          `).join('')}
+        </tbody></table>
+      </div>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      const tplEl = el.querySelector('#wbq-tpl');
+      const nextBtn = el.querySelector('#wbq-next');
+
+      const openOne = (r) => {
+        const url = waUrl(r.phone, formatMsg(tplEl.value, r));
+        if (url) {
+          addAudit('billing.wa_bulk_sent', r.nis, `Kirim WA penagihan massal ke ${r.full_name} (${r.phone}) — minus ${rupiah(r.shortfall_amount)}`);
+          saveState();
+          window.open(url, '_blank', 'noopener');
+        }
+      };
+
+      el.querySelector('#wbq-copy-all').onclick = () => {
+        const txt = eligibleRows.map((r, i) => `${i + 1}. ${r.full_name} (${r.phone || 'no WA kosong'})\n${formatMsg(tplEl.value, r)}`).join('\n\n---\n\n');
+        navigator.clipboard?.writeText(txt).then(() => toast('Seluruh daftar & pesan berhasil disalin!', 'success')).catch(() => toast('Gagal menyalin.', 'error'));
+      };
+
+      el.querySelectorAll('[data-wbq-one]').forEach((b) => {
+        b.onclick = () => openOne(eligibleRows[Number(b.dataset.wbqOne)]);
+      });
+
+      if (nextBtn && withPhone.length) {
+        nextBtn.onclick = () => {
+          if (queueIdx >= withPhone.length) {
+            toast('Semua siswa dalam antrian sudah dibuka di WhatsApp!', 'success');
+            return;
+          }
+          openOne(withPhone[queueIdx]);
+          queueIdx++;
+          if (queueIdx < withPhone.length) {
+            nextBtn.textContent = `📲 Kirim Berikutnya (${queueIdx + 1}/${withPhone.length})`;
+          } else {
+            nextBtn.textContent = `✓ Selesai (${withPhone.length}/${withPhone.length})`;
+            nextBtn.disabled = true;
+          }
+        };
+      }
+    });
+  }
+
+  function showWaScheduleModal() {
+    if (!requireSachou('Atur Jadwal Pengingat WA Otomatis')) return;
+    const sched = db.waReminderSchedule || { enabled: false, day: 10, template: '' };
+    const defaultTpl = sched.template || `Assalamu'alaikum / Halo *{nama}* ({kelas}),\n\nPengingat pembayaran dari *${CFG.companyName}*:\n• Tagihan: {tahap}\n• *Sisa kekurangan: {sisa}*\n• Jatuh tempo: {tempo}\n\nMohon kirim bukti transfer jika sudah membayar. Terima kasih.`;
+
+    openModal(`
+      <div class="modal-header">
+        <h3>⏰ Jadwal Pengingat WA Otomatis</h3>
+        <button class="btn btn-sm btn-outline" data-close>Tutup</button>
+      </div>
+      <div class="card" style="background:#EFF6FF;border-color:#BFDBFE;padding:9px 12px;margin-bottom:10px;font-size:12px;color:#1E3A8A;">
+        Setiap bulan pada tanggal yang dipilih, sistem otomatis menampilkan pengingat &amp; tombol 1-klik <strong>Antrian Kirim WA</strong> untuk seluruh siswa menunggak <strong>(kecuali status Menunggu Sachou)</strong>.
+      </div>
+      <form id="wa-sched-form">
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:700;margin-bottom:10px;cursor:pointer;">
+          <input type="checkbox" id="ws-enabled" ${sched.enabled ? 'checked' : ''} style="width:auto;"/>
+          Aktifkan Pengingat Otomatis Bulanan
+        </label>
+        <div class="field">
+          <label>Kirim / Trigger Setiap Tanggal (1–28)</label>
+          <input id="ws-day" type="number" min="1" max="28" required value="${sched.day || 10}"/>
+        </div>
+        <div class="field">
+          <label>Template Pesan Otomatis</label>
+          <textarea id="ws-tpl" rows="6" style="font-size:12px;">${esc(defaultTpl)}</textarea>
+        </div>
+        <button class="btn btn-primary btn-block" type="submit">Simpan Jadwal Pengingat</button>
+      </form>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      el.querySelector('#wa-sched-form').onsubmit = (e) => {
+        e.preventDefault();
+        db.waReminderSchedule = {
+          enabled: el.querySelector('#ws-enabled').checked,
+          day: Math.min(28, Math.max(1, Number(el.querySelector('#ws-day').value || 10))),
+          template: el.querySelector('#ws-tpl').value.trim(),
+          exclude_pending: true,
+        };
+        addAudit('billing.wa_schedule_updated', 'schedule', `Pengingat WA otomatis: ${db.waReminderSchedule.enabled ? 'AKTIF tgl ' + db.waReminderSchedule.day : 'NONAKTIF'} (kecuali Menunggu Sachou)`);
+        saveState();
+        closeModal();
+        toast('Jadwal pengingat WA otomatis berhasil disimpan!', 'success');
+        render();
+      };
+    });
   }
 
   // ===================== AUDIT LOG (HASH-CHAIN IMMUTABLE) =====================
