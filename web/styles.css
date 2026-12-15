@@ -560,8 +560,112 @@ table.data td {
 
 /* Responsive Corporate Finance Dashboard Layout */
 .sidebar-brand, .sidebar-user { display: none; }
+.nav-label-mobile { display: inline; }
+.nav-label-desktop { display: none; }
+
+@media (max-width: 819px) {
+  .topbar {
+    padding: calc(10px + env(safe-area-inset-top)) 12px 10px;
+    gap: 8px;
+    flex-wrap: nowrap;
+  }
+  .topbar-title h1 {
+    font-size: 14.5px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    white-space: normal;
+    line-height: 1.2;
+  }
+  .topbar-title small {
+    font-size: 10.5px;
+    line-height: 1.25;
+    display: block;
+    margin-top: 2px;
+  }
+  .topbar-actions {
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .icon-btn {
+    padding: 6px 8px;
+    font-size: 11px;
+    white-space: nowrap;
+    flex-shrink: 0;
+    border-radius: 8px;
+  }
+  .mode-pill {
+    font-size: 9.5px;
+    padding: 2px 7px;
+  }
+  .content {
+    padding: 12px 10px calc(92px + env(safe-area-inset-bottom));
+  }
+  .month-bar {
+    gap: 6px;
+  }
+  .month-bar strong {
+    font-size: 14px;
+    text-align: center;
+    white-space: nowrap;
+  }
+  .month-bar .btn-sm {
+    padding: 6px 8px;
+    font-size: 11.5px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .kpi-grid-4 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .kpi-grid-4 .card {
+    margin-bottom: 0;
+    padding: 11px 10px;
+  }
+  .kpi-label { font-size: 10.5px; }
+  .kpi-value {
+    font-size: 14.5px;
+    letter-spacing: -0.2px;
+    word-break: break-word;
+  }
+  .kpi-sub { font-size: 10.5px; }
+  .kv-row { font-size: 12px; }
+  .bottom-nav {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 2px;
+    overflow: hidden;
+    padding: 5px 2px calc(6px + env(safe-area-inset-bottom));
+  }
+  .nav-item {
+    min-width: 0;
+    width: 100%;
+    padding: 5px 2px;
+    font-size: 10px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .nav-item .nav-ico { font-size: 17px; }
+  .nav-dot {
+    top: 1px;
+    right: 6px;
+  }
+}
+
+@media (max-width: 440px) {
+  .topbar-title small { display: none; }
+  .kpi-value { font-size: 13.5px; }
+  .icon-btn-label { display: none; }
+}
 
 @media (min-width: 820px) {
+  .nav-label-mobile { display: none; }
+  .nav-label-desktop { display: inline; }
   body { background: #F1F5F9; }
   .app-shell {
     max-width: 100%;

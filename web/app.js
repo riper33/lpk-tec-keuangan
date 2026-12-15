@@ -532,8 +532,15 @@
     const cashGross = paidThisMonth.reduce((a, p) => a + p.gross_amount, 0);
     const cashNet = paidThisMonth.reduce((a, p) => a + (p.net_amount ?? p.gross_amount), 0);
 
+    const autoTarget = target;
+    const isUnfiltered = !filters.class_id && !filters.entry_year;
+    const customRaw = isUnfiltered && db.monthlyTargets ? db.monthlyTargets[month] : null;
+    const hasCustom = customRaw !== null && customRaw !== undefined && Number(customRaw) > 0;
+    const finalTarget = hasCustom ? Number(customRaw) : autoTarget;
+
     return {
-      target, realized, variance: realized - target, feeTotal, cashGross, cashNet,
+      target: finalTarget, autoTarget, isCustomTarget: hasCustom,
+      realized, variance: realized - finalTarget, feeTotal, cashGross, cashNet,
       pct: target > 0 ? (realized / target) * 100 : 0,
       shortfall,
     };
@@ -975,16 +982,85 @@
   }
 
   // ===================== DASHBOARD =====================
+  function showEditMonthlyTargetModal(month, mv) {
+    if (!requireSachou('Edit Target Bulanan')) return;
+    openModal(`
+      <div class="modal-header">
+        <h3>✏️ Edit Target Bulanan (${esc(monthLabel(month))})</h3>
+        <button class="btn btn-sm btn-outline" data-close>Tutup</button>
+      </div>
+      <div class="card" style="background:#EFF6FF;border-color:#BFDBFE;margin-bottom:10px;padding:9px 12px;">
+        <div style="font-size:12px;color:#1E3A8A;">
+          <strong>Khusus Sachou:</strong> Mengatur target pemasukan untuk bulan <strong>${esc(month)}</strong>. Admin/Bendahara hanya dapat melihat dan tidak bisa mengubah angka ini.
+        </div>
+      </div>
+      <div class="proof-meta" style="margin-bottom:10px;">
+        <div class="kv-row"><span>Target Otomatis (dari Tagihan)</span><strong>${rupiah(mv.autoTarget)}</strong></div>
+        <div class="kv-row"><span>Target Aktif Saat Ini</span><strong>${rupiah(mv.target)} ${mv.isCustomTarget ? '<span class="badge b-sebagian">Kustom</span>' : ''}</strong></div>
+        <div class="kv-row"><span>Realisasi Masuk</span><strong class="text-success">${rupiah(mv.realized)}</strong></div>
+      </div>
+      <form id="mt-form">
+        <div class="field">
+          <label>Target Bulanan Baru (Rp) *</label>
+          <input id="mt-val" type="number" min="1" required value="${Math.round(mv.target)}"/>
+        </div>
+        <div class="field">
+          <label>Alasan Perubahan (untuk Audit Log) *</label>
+          <input id="mt-reason" required minlength="3" placeholder="cth: Penyesuaian target kas masuk Desember 2026"/>
+        </div>
+        <div class="btn-row" style="gap:8px;flex-wrap:wrap;">
+          ${mv.isCustomTarget ? `<button type="button" class="btn btn-outline" id="mt-reset" style="flex:1;">Reset Otomatis</button>` : ''}
+          <button type="submit" class="btn btn-primary" style="flex:2;">Simpan Target Bulanan</button>
+        </div>
+      </form>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      const resetBtn = el.querySelector('#mt-reset');
+      if (resetBtn) {
+        resetBtn.onclick = () => {
+          if (!confirm('Kembalikan target bulan ini ke perhitungan otomatis dari total tagihan?')) return;
+          if (db.monthlyTargets) delete db.monthlyTargets[month];
+          addAudit('target.monthly_reset', month, `Reset target bulan ${month} ke otomatis (${rupiah(mv.autoTarget)})`);
+          saveState();
+          closeModal();
+          toast('Target bulanan dikembalikan ke otomatis.', 'success');
+          render();
+        };
+      }
+      el.querySelector('#mt-form').onsubmit = (e) => {
+        e.preventDefault();
+        const val = Number(el.querySelector('#mt-val').value || 0);
+        const reason = el.querySelector('#mt-reason').value.trim();
+        if (val <= 0) { toast('Nominal target harus lebih dari 0.', 'error'); return; }
+        if (reason.length < 3) { toast('Isi alasan perubahan minimal 3 karakter.', 'error'); return; }
+        db.monthlyTargets = db.monthlyTargets || {};
+        const oldVal = mv.target;
+        db.monthlyTargets[month] = val;
+        addAudit('target.monthly_updated', month, `${rupiah(oldVal)} → ${rupiah(val)} — ${reason}`);
+        saveState();
+        closeModal();
+        toast(`Target bulan ${monthLabel(month)} diperbarui ke ${rupiah(val)}!`, 'success');
+        render();
+      };
+    });
+  }
+
   function varianceCardHtml(mv, withBtn = false) {
     const isMinus = mv.variance < 0;
     const pct = Math.min(100, Math.max(0, mv.pct));
     return `
       <div class="card">
-        <div class="item-head">
+        <div class="item-head" style="align-items:center;">
           <span class="item-title">Target vs Realisasi (${esc(ui.month)})</span>
           <strong class="${isMinus ? 'text-danger' : 'text-success'}">${pct.toFixed(1)}%</strong>
         </div>
-        <div class="kv-row"><span>Target Jatuh Tempo</span><strong>${rupiah(mv.target)}</strong></div>
+        <div class="kv-row">
+          <span>Target ${mv.isCustomTarget ? 'Kustom Sachou' : 'Jatuh Tempo'}</span>
+          <strong style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;">
+            ${rupiah(mv.target)}
+            ${isSachou() ? `<button class="btn btn-sm btn-outline-primary" data-edit-monthly-target style="padding:2px 7px;font-size:10.5px;">✏️ Edit Target</button>` : `<span class="badge b-batal" style="font-size:9.5px;padding:2px 6px;">🔒 Sachou</span>`}
+          </strong>
+        </div>
         <div class="kv-row"><span>Realisasi Terbayar</span><strong>${rupiah(mv.realized)}</strong></div>
         <div class="kv-row"><span>${isMinus ? 'Selisih / Minus Bulan Ini' : 'Selisih Bulan Ini'}</span><strong class="${isMinus ? 'text-danger' : 'text-success'}">${signedRupiah(mv.variance)}</strong></div>
         <div style="border-top:1px solid #E2E8F0;margin:6px 0;"></div>
@@ -1022,9 +1098,9 @@
     container.innerHTML = `
       <div class="card">
         <div class="month-bar">
-          <button class="btn btn-sm btn-outline" id="m-prev">‹ Bulan Sebelumnya</button>
+          <button class="btn btn-sm btn-outline" id="m-prev">‹ Sebelumnya</button>
           <strong>${esc(monthLabel(ui.month))}</strong>
-          <button class="btn btn-sm btn-outline" id="m-next">Bulan Berikutnya ›</button>
+          <button class="btn btn-sm btn-outline" id="m-next">Berikutnya ›</button>
         </div>
       </div>
 
@@ -1090,6 +1166,8 @@
 
     container.querySelector('#m-prev').onclick = () => { ui.month = shiftMonth(ui.month, -1); render(); };
     container.querySelector('#m-next').onclick = () => { ui.month = shiftMonth(ui.month, 1); render(); };
+    const emtBtn = container.querySelector('[data-edit-monthly-target]');
+    if (emtBtn) emtBtn.onclick = () => showEditMonthlyTargetModal(ui.month, mv);
     container.querySelector('#btn-see-minus').onclick = () => { ui.tab = 'reports'; ui.reportTab = 'monthly-variance'; render(); };
     container.querySelector('#qa-input-manual').onclick = () => showManualInputModal(null);
     const qb = container.querySelector('#qa-batch-paid');
@@ -2764,6 +2842,8 @@
           showWaBillingModal(st, inv || null);
         };
       });
+      const repEmt = body.querySelector('[data-edit-monthly-target]');
+      if (repEmt) repEmt.onclick = () => showEditMonthlyTargetModal(ui.month, mv);
     } else if (ui.reportTab === 'transactions') {
       const list = calcTransactions(f);
       const totGross = list.reduce((a, p) => a + p.gross_amount, 0);
@@ -2952,8 +3032,8 @@
             <small>${esc(pSub)}</small>
           </div>
           <div class="topbar-actions">
-            <button class="icon-btn" id="btn-account" title="Ganti Password & Keamanan">🔑 Akun</button>
-            <button class="icon-btn" id="btn-install-top">📲 Pasang</button>
+            <button class="icon-btn" id="btn-account" title="Ganti Password & Keamanan">🔑 <span class="icon-btn-label">Akun</span></button>
+            <button class="icon-btn" id="btn-install-top" title="Pasang Aplikasi">📲 <span class="icon-btn-label">Pasang</span></button>
             <button class="icon-btn" id="btn-logout">Keluar</button>
           </div>
         </header>
@@ -2968,11 +3048,11 @@
               <span>Sistem Keuangan LPK</span>
             </div>
           </div>
-          <button class="nav-item ${ui.tab === 'home' ? 'active' : ''}" data-t="home"><span class="nav-ico">📊</span>Dashboard</button>
-          <button class="nav-item ${ui.tab === 'students' ? 'active' : ''}" data-t="students"><span class="nav-ico">👥</span>Data Siswa</button>
-          <button class="nav-item ${ui.tab === 'verify' ? 'active' : ''}" data-t="verify"><span class="nav-ico">✅</span>Verifikasi Manual${pendingVerify ? `<span class="nav-dot">${pendingVerify}</span>` : ''}</button>
-          <button class="nav-item ${ui.tab === 'reports' ? 'active' : ''}" data-t="reports"><span class="nav-ico">📑</span>Laporan Keuangan</button>
-          <button class="nav-item ${ui.tab === 'audit' ? 'active' : ''}" data-t="audit"><span class="nav-ico">🛡️</span>Audit Log</button>
+          <button class="nav-item ${ui.tab === 'home' ? 'active' : ''}" data-t="home"><span class="nav-ico">📊</span><span class="nav-label-mobile">Dashboard</span><span class="nav-label-desktop">Dashboard</span></button>
+          <button class="nav-item ${ui.tab === 'students' ? 'active' : ''}" data-t="students"><span class="nav-ico">👥</span><span class="nav-label-mobile">Siswa</span><span class="nav-label-desktop">Data Siswa</span></button>
+          <button class="nav-item ${ui.tab === 'verify' ? 'active' : ''}" data-t="verify"><span class="nav-ico">✅</span><span class="nav-label-mobile">Verifikasi</span><span class="nav-label-desktop">Verifikasi Manual</span>${pendingVerify ? `<span class="nav-dot">${pendingVerify}</span>` : ''}</button>
+          <button class="nav-item ${ui.tab === 'reports' ? 'active' : ''}" data-t="reports"><span class="nav-ico">📑</span><span class="nav-label-mobile">Laporan</span><span class="nav-label-desktop">Laporan Keuangan</span></button>
+          <button class="nav-item ${ui.tab === 'audit' ? 'active' : ''}" data-t="audit"><span class="nav-ico">🛡️</span><span class="nav-label-mobile">Audit</span><span class="nav-label-desktop">Audit Log</span></button>
           <div class="sidebar-user">
             <strong>${esc(session.user.name)}</strong>
             <small>${esc(session.user.email)}</small>
