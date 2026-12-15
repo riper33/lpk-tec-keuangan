@@ -1734,17 +1734,11 @@
   function renderStudents(container) {
     const f = ui.studentFilter;
     const years = [...new Set(db.classes.map((c) => c.entry_year))].sort((a, b) => b - a);
-    const list = db.students.filter((st) => {
-      if (f.class_id && st.class_id !== Number(f.class_id)) return false;
-      if (f.entry_year && st.entry_year !== Number(f.entry_year)) return false;
-      if (f.search && !`${st.full_name} ${st.nis} ${st.phone || ''}`.toLowerCase().includes(f.search.toLowerCase())) return false;
-      return true;
-    });
 
     container.innerHTML = `
       <div class="card">
         <div class="item-head" style="margin-bottom:10px;flex-wrap:wrap;gap:8px;">
-          <strong style="font-size:15.5px;">Data Siswa (${list.length})</strong>
+          <strong id="st-count" style="font-size:15.5px;">Data Siswa (0)</strong>
           <div class="btn-row">
             ${isSachou() ? `<button class="btn btn-sm btn-success" id="btn-sync-excel" title="Muat ulang data Excel 286 siswa & Matching Job">📊 Muat Data Excel</button>` : ''}
             <button class="btn btn-sm btn-outline" id="btn-scan-qr-inline" title="Opsional: jika kartu QR dicetak">📷 Scan QR</button>
@@ -1752,7 +1746,7 @@
             <button class="btn btn-sm btn-primary" id="btn-add-student">+ Tambah Siswa</button>
           </div>
         </div>
-        <div class="field"><input id="st-search" placeholder="Cari nama, NIS, atau no. HP..." value="${esc(f.search)}"/></div>
+        <div class="field"><input id="st-search" type="search" placeholder="Cari nama, NIS, atau no. HP..." value="${esc(f.search)}"/></div>
         <div class="form-grid">
           <div class="field" style="margin:0;">
             <select id="st-class"><option value="">Semua Kelas</option>${db.classes.map((c) => `<option value="${c.id}" ${Number(f.class_id) === c.id ? 'selected' : ''}>${esc(c.name)} (${c.entry_year})</option>`).join('')}</select>
@@ -1763,7 +1757,22 @@
         </div>
       </div>
 
-      ${list.map((st) => {
+      <div id="st-list-wrap"></div>
+    `;
+
+    const countEl = container.querySelector('#st-count');
+    const listWrap = container.querySelector('#st-list-wrap');
+
+    const drawStudentList = () => {
+      const q = (f.search || '').trim().toLowerCase();
+      const list = db.students.filter((st) => {
+        if (f.class_id && st.class_id !== Number(f.class_id)) return false;
+        if (f.entry_year && st.entry_year !== Number(f.entry_year)) return false;
+        if (q && !`${st.full_name} ${st.nis} ${st.phone || ''}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      countEl.textContent = `Data Siswa (${list.length})`;
+      listWrap.innerHTML = list.map((st) => {
         const cls = getClass(st.class_id);
         const invs = db.invoices.filter((i) => i.student_id === st.id && i.status !== 'batal');
         const paid = invs.reduce((a, i) => a + i.paid_amount, 0);
@@ -1783,15 +1792,18 @@
             </div>
           </div>
         `;
-      }).join('') || '<div class="card empty">Tidak ada siswa sesuai filter.</div>'}
-    `;
+      }).join('') || '<div class="card empty">Tidak ada siswa sesuai filter.</div>';
 
-    container.querySelector('#st-search').oninput = (e) => { f.search = e.target.value; renderStudents(container); };
-    container.querySelector('#st-class').onchange = (e) => { f.class_id = e.target.value; renderStudents(container); };
-    container.querySelector('#st-year').onchange = (e) => { f.entry_year = e.target.value; renderStudents(container); };
-    container.querySelectorAll('[data-open-student]').forEach((el) => {
-      el.onclick = () => { ui.studentDetailId = Number(el.dataset.openStudent); ui.studentDetailTab = 'invoices'; render(); };
-    });
+      listWrap.querySelectorAll('[data-open-student]').forEach((el) => {
+        el.onclick = () => { ui.studentDetailId = Number(el.dataset.openStudent); ui.studentDetailTab = 'invoices'; render(); };
+      });
+    };
+
+    drawStudentList();
+
+    container.querySelector('#st-search').oninput = (e) => { f.search = e.target.value; drawStudentList(); };
+    container.querySelector('#st-class').onchange = (e) => { f.class_id = e.target.value; drawStudentList(); };
+    container.querySelector('#st-year').onchange = (e) => { f.entry_year = e.target.value; drawStudentList(); };
     container.querySelector('#btn-add-student').onclick = showAddStudentModal;
     container.querySelector('#btn-import-students').onclick = showImportStudentsModal;
     container.querySelector('#btn-scan-qr-inline').onclick = showQrScannerModal;
