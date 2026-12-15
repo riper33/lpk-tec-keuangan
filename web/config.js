@@ -11,8 +11,13 @@ window.LPK_CONFIG = {
   paymentGateway: 'DOKU',
   dokuEnvironment: 'sandbox',
   dokuStatus: 'menunggu_konfigurasi',
+  // Database Online (Supabase) — isi langsung di sini atau melalui menu Akun -> Database Online (khusus Sachou)
+  supabaseUrl: '',
+  supabaseAnonKey: '',
+  supabaseStateId: 'lpk-tec-main',
   defaultApiBaseUrl: '',
   storageKeyState: 'lpk_tec_prod_state_v1',
   storageKeySession: 'lpk_tec_prod_session_v1',
   storageKeyApiUrl: 'lpk_tec_prod_api_url_v1',
+  storageKeyCloud: 'lpk_tec_prod_cloud_cfg_v1',
 };

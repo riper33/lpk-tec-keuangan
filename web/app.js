@@ -427,7 +427,196 @@
     return { students: addedStudents, payments: addedPayments, totalPaid };
   }
 
-  const saveState = () => localStorage.setItem(CFG.storageKeyState, JSON.stringify(db));
+  // ===================== CLOUD SYNC (SUPABASE REST) =====================
+  const cloud = {
+    status: 'local', // 'local' | 'syncing' | 'synced' | 'error'
+    lastSyncAt: null,
+    lastError: null,
+    pushTimer: null,
+    pollTimer: null,
+    inFlight: false,
+  };
+
+  function getCloudCfg() {
+    let saved = {};
+    try { saved = JSON.parse(localStorage.getItem(CFG.storageKeyCloud || 'lpk_tec_prod_cloud_cfg_v1') || '{}'); } catch (_) {}
+    const url = (saved.url || CFG.supabaseUrl || '').trim().replace(/\/+$/, '');
+    const anonKey = (saved.anonKey || CFG.supabaseAnonKey || '').trim();
+    const stateId = (saved.stateId || CFG.supabaseStateId || 'lpk-tec-main').trim();
+    return { url, anonKey, stateId };
+  }
+
+  function isCloudEnabled() {
+    const c = getCloudCfg();
+    return Boolean(c.url && c.anonKey && /^https?:\/\//i.test(c.url));
+  }
+
+  function cloudHeaders(extra = {}) {
+    const { anonKey } = getCloudCfg();
+    return {
+      apikey: anonKey,
+      Authorization: `Bearer ${anonKey}`,
+      'Content-Type': 'application/json',
+      ...extra,
+    };
+  }
+
+  async function cloudPullState(silent = true) {
+    if (!isCloudEnabled() || cloud.inFlight) return false;
+    const { url, stateId } = getCloudCfg();
+    cloud.inFlight = true;
+    try {
+      cloud.status = 'syncing';
+      const res = await fetch(`${url}/rest/v1/app_state?id=eq.${encodeURIComponent(stateId)}&select=data,version,updated_at,updated_by`, {
+        method: 'GET',
+        headers: cloudHeaders(),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const rows = await res.json();
+      if (Array.isArray(rows) && rows.length > 0 && rows[0]?.data?.students) {
+        const remote = rows[0].data;
+        const remoteVer = Number(rows[0].version || 0);
+        const localVer = Number(db._cloud_version || 0);
+        if (remoteVer >= localVer || !silent) {
+          db = remote;
+          db._cloud_version = remoteVer;
+          localStorage.setItem(CFG.storageKeyState, JSON.stringify(db));
+          // Tarik juga audit_logs terpusat agar Sachou melihat seluruh aksi Admin & Sachou
+          await cloudPullAuditLogs();
+          cloud.status = 'synced';
+          cloud.lastSyncAt = new Date().toISOString();
+          cloud.lastError = null;
+          if (session) render();
+        } else {
+          cloud.status = 'synced';
+          cloud.lastSyncAt = new Date().toISOString();
+        }
+        return true;
+      } else {
+        // Belum ada data di server -> dorong state lokal pertama kali
+        cloud.inFlight = false;
+        await cloudPushState(true);
+        return true;
+      }
+    } catch (err) {
+      cloud.status = 'error';
+      cloud.lastError = String(err?.message || err);
+      if (!silent) toast(`Gagal sinkron DB online: ${cloud.lastError}`, 'error');
+      return false;
+    } finally {
+      cloud.inFlight = false;
+    }
+  }
+
+  async function cloudPullAuditLogs() {
+    if (!isCloudEnabled()) return false;
+    const { url } = getCloudCfg();
+    try {
+      const res = await fetch(`${url}/rest/v1/audit_logs?select=id,client_log_id,actor,role,action,entity,reason,prev_hash,hash,created_at&order=id.desc&limit=300`, {
+        method: 'GET',
+        headers: cloudHeaders(),
+      });
+      if (!res.ok) return false;
+      const rows = await res.json();
+      if (Array.isArray(rows) && rows.length > 0) {
+        db.auditLogs = rows.map((r) => ({
+          id: r.client_log_id || r.id,
+          actor: r.actor,
+          role: r.role,
+          action: r.action,
+          entity: r.entity,
+          reason: r.reason || '',
+          prev_hash: r.prev_hash || '',
+          hash: r.hash || '',
+          created_at: r.created_at,
+        }));
+        localStorage.setItem(CFG.storageKeyState, JSON.stringify(db));
+        return true;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function cloudPushState(force = false) {
+    if (!isCloudEnabled()) return false;
+    const { url, stateId } = getCloudCfg();
+    try {
+      cloud.status = 'syncing';
+      const nextVer = Number(db._cloud_version || 0) + 1;
+      db._cloud_version = nextVer;
+      const payload = {
+        id: stateId,
+        data: db,
+        version: nextVer,
+        updated_at: new Date().toISOString(),
+        updated_by: session?.user?.name || 'system',
+      };
+      const res = await fetch(`${url}/rest/v1/app_state?on_conflict=id`, {
+        method: 'POST',
+        headers: cloudHeaders({ Prefer: 'resolution=merge-duplicates,return=minimal' }),
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      localStorage.setItem(CFG.storageKeyState, JSON.stringify(db));
+      cloud.status = 'synced';
+      cloud.lastSyncAt = new Date().toISOString();
+      cloud.lastError = null;
+      return true;
+    } catch (err) {
+      cloud.status = 'error';
+      cloud.lastError = String(err?.message || err);
+      if (force) toast(`Gagal menyimpan ke DB online: ${cloud.lastError}`, 'error');
+      return false;
+    }
+  }
+
+  async function cloudAppendAudit(log) {
+    if (!isCloudEnabled() || !log) return false;
+    const { url } = getCloudCfg();
+    try {
+      await fetch(`${url}/rest/v1/audit_logs`, {
+        method: 'POST',
+        headers: cloudHeaders({ Prefer: 'return=minimal' }),
+        body: JSON.stringify({
+          client_log_id: log.id,
+          actor: log.actor,
+          role: log.role,
+          action: log.action,
+          entity: log.entity,
+          reason: log.reason || '',
+          prev_hash: log.prev_hash || '',
+          hash: log.hash || '',
+          created_at: log.created_at,
+        }),
+      });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function scheduleCloudPush() {
+    if (!isCloudEnabled()) return;
+    clearTimeout(cloud.pushTimer);
+    cloud.pushTimer = setTimeout(() => { cloudPushState(false); }, 300);
+  }
+
+  function startCloudSyncLoop() {
+    if (cloud.pollTimer) clearInterval(cloud.pollTimer);
+    if (!isCloudEnabled()) { cloud.status = 'local'; return; }
+    cloudPullState(true);
+    cloud.pollTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      cloudPullState(true);
+    }, 10000);
+  }
+
+  const saveState = () => {
+    localStorage.setItem(CFG.storageKeyState, JSON.stringify(db));
+    scheduleCloudPush();
+  };
 
   let session = (() => {
     try {
@@ -458,6 +647,7 @@
     studentDetailId: null,
     studentDetailTab: 'invoices',
     reportTab: 'monthly-variance',
+    auditRoleFilter: 'all',
     reportFilter: { class_id: '', entry_year: '', method: '', date_from: '', date_to: '' },
     apiUrl: localStorage.getItem(CFG.storageKeyApiUrl) || CFG.defaultApiBaseUrl || '',
     installBannerDismissed: false,
@@ -480,7 +670,9 @@
     const role = session?.user?.role || 'system';
     const created_at = new Date().toISOString();
     const hash = simpleHash(`${prevHash}|${id}|${actor}|${action}|${entity}|${reason}|${created_at}`);
-    db.auditLogs.unshift({ id, actor, role, action, entity, reason, created_at, prev_hash: prevHash, hash });
+    const logEntry = { id, actor, role, action, entity, reason, created_at, prev_hash: prevHash, hash };
+    db.auditLogs.unshift(logEntry);
+    cloudAppendAudit(logEntry);
   };
 
   const syncInvoice = (inv) => {
@@ -976,7 +1168,56 @@
           </form>
         </div>
       ` : ''}
+
+      ${isSachou() ? `
+        <div style="margin-top:16px;padding-top:14px;border-top:1px solid #E2E8F0;">
+          <div style="font-weight:700;font-size:13.5px;margin-bottom:4px;">☁️ Database Online (Supabase Sync)</div>
+          <div class="item-meta" style="margin-bottom:8px;">
+            Status: <strong>${isCloudEnabled() ? (cloud.status === 'synced' ? '🟢 Tersinkron Online' : cloud.status === 'error' ? '🔴 Error: ' + esc(cloud.lastError || '') : '🟡 Menghubungkan...') : '⚪ Belum Dikonfigurasi (Mode Lokal Browser)'}</strong>
+          </div>
+          <form id="cloud-cfg-form">
+            <div class="field"><label>Supabase Project URL</label><input id="cc-url" placeholder="https://xxxxxx.supabase.co" value="${esc(getCloudCfg().url)}"/></div>
+            <div class="field"><label>Supabase Anon Key</label><input id="cc-key" placeholder="eyJhbGciOi..." value="${esc(getCloudCfg().anonKey)}"/></div>
+            <div class="btn-row" style="gap:6px;flex-wrap:wrap;">
+              <button class="btn btn-primary btn-sm" type="submit" style="flex:2;">Simpan &amp; Sinkronkan</button>
+              ${isCloudEnabled() ? `<button class="btn btn-outline btn-sm" type="button" id="cc-sync-now">↻ Sync</button><button class="btn btn-outline-danger btn-sm" type="button" id="cc-clear">Putus</button>` : ''}
+            </div>
+          </form>
+        </div>
+      ` : ''}
     `, (el) => {
+      const ccForm = el.querySelector('#cloud-cfg-form');
+      if (ccForm) {
+        ccForm.onsubmit = async (e) => {
+          e.preventDefault();
+          const url = el.querySelector('#cc-url').value.trim().replace(/\/+$/, '');
+          const anonKey = el.querySelector('#cc-key').value.trim();
+          if (!url || !anonKey) { toast('Isi URL dan Anon Key Supabase.', 'error'); return; }
+          localStorage.setItem(CFG.storageKeyCloud || 'lpk_tec_prod_cloud_cfg_v1', JSON.stringify({ url, anonKey, stateId: CFG.supabaseStateId || 'lpk-tec-main' }));
+          toast('Menghubungkan ke Database Online...', 'info');
+          const ok = await cloudPullState(false);
+          if (ok) {
+            toast('Berhasil terhubung & tersinkron ke Database Online!', 'success');
+            startCloudSyncLoop();
+            closeModal();
+            render();
+          }
+        };
+        const syncNow = el.querySelector('#cc-sync-now');
+        if (syncNow) syncNow.onclick = async () => {
+          const ok = await cloudPullState(false);
+          if (ok) { toast('Sinkronisasi online berhasil!', 'success'); render(); }
+        };
+        const clearBtn = el.querySelector('#cc-clear');
+        if (clearBtn) clearBtn.onclick = () => {
+          if (!confirm('Putuskan koneksi Database Online dan kembali ke mode lokal browser?')) return;
+          localStorage.removeItem(CFG.storageKeyCloud || 'lpk_tec_prod_cloud_cfg_v1');
+          startCloudSyncLoop();
+          toast('Koneksi DB online diputus.', 'info');
+          closeModal();
+          render();
+        };
+      }
       el.querySelector('[data-close]').onclick = closeModal;
       el.querySelector('#chg-pass-form').onsubmit = async (e) => {
         e.preventDefault();
@@ -3017,37 +3258,63 @@
   // ===================== AUDIT LOG (HASH-CHAIN IMMUTABLE) =====================
   function renderAuditLogs(container) {
     const check = verifyAuditChain();
+    const rf = ui.auditRoleFilter || 'all';
+    const logs = rf === 'all' ? db.auditLogs : db.auditLogs.filter((l) => (l.role || 'system').toLowerCase() === rf);
+    const adminCount = db.auditLogs.filter((l) => (l.role || '').toLowerCase() === 'admin').length;
+    const sachouCount = db.auditLogs.filter((l) => (l.role || '').toLowerCase() === 'sachou').length;
+    const onlineActive = isCloudEnabled();
+
     container.innerHTML = `
       <div class="card ${check.valid ? '' : 'card-danger'}">
-        <div class="item-head">
+        <div class="item-head" style="flex-wrap:wrap;gap:8px;">
           <div>
             <div class="item-title">Audit Log Keuangan (Anti-Manipulasi)</div>
-            <div class="item-meta">Tidak ada fitur edit atau hapus. Setiap perubahan terikat rantai hash.</div>
+            <div class="item-meta">Tidak ada fitur edit atau hapus. Sachou dapat memantau seluruh aktivitas Admin.</div>
           </div>
           <span class="badge ${check.valid ? 'b-lunas' : 'b-terlambat'}">
             ${check.valid ? '✓ Integritas Valid' : '⚠ Hash Rusak'}
           </span>
         </div>
-        <div style="margin-top:8px;padding:7px 10px;border-radius:8px;background:#EFF6FF;border:1px solid #BFDBFE;font-size:11.5px;color:#1E3A8A;">
-          🔄 <strong>Sinkronisasi Tab Aktif:</strong> Semua perubahan &amp; audit log antar tab di browser ini otomatis tersinkronisasi.
-          ${!ui.apiUrl ? '<br/>⚠️ <em>Catatan: Untuk sinkronisasi 1 Audit Log terpusat antar 2 perangkat berbeda (HP &amp; Laptop), perlu dihubungkan ke server database online.</em>' : ''}
+        <div style="margin-top:8px;padding:7px 10px;border-radius:8px;background:${onlineActive && cloud.status === 'synced' ? '#ECFDF5' : '#EFF6FF'};border:1px solid ${onlineActive && cloud.status === 'synced' ? '#A7F3D0' : '#BFDBFE'};font-size:11.5px;color:${onlineActive && cloud.status === 'synced' ? '#065F46' : '#1E3A8A'};display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span>
+            ${onlineActive
+              ? (cloud.status === 'synced' ? `🟢 <strong>DB Online Tersinkron</strong> (${cloud.lastSyncAt ? fmtDateTime(cloud.lastSyncAt) : 'baru saja'}) — aktivitas Admin &amp; Sachou dari semua perangkat tergabung di sini.` : cloud.status === 'error' ? `🔴 <strong>Sync Error:</strong> ${esc(cloud.lastError || '')}` : '🟡 <strong>Menyinkronkan ke DB Online...</strong>')
+              : `🔄 <strong>Mode Lokal (Multi-Tab Sync Aktif).</strong> Untuk sinkron 1 Audit Log antar HP &amp; Laptop, Sachou dapat mengisi konfigurasi Supabase di menu <strong>🔑 Akun → Database Online</strong>.`}
+          </span>
+          ${onlineActive ? `<button class="btn btn-sm btn-outline" id="btn-audit-sync">↻ Sync</button>` : ''}
         </div>
       </div>
 
-      ${db.auditLogs.map((l) => `
+      <div class="tabs">
+        <button class="tab-btn ${rf === 'all' ? 'active' : ''}" data-af="all">Semua (${db.auditLogs.length})</button>
+        <button class="tab-btn ${rf === 'admin' ? 'active' : ''}" data-af="admin">Admin / Bendahara (${adminCount})</button>
+        <button class="tab-btn ${rf === 'sachou' ? 'active' : ''}" data-af="sachou">Sachou (${sachouCount})</button>
+        <button class="tab-btn ${rf === 'system' ? 'active' : ''}" data-af="system">System</button>
+      </div>
+
+      ${logs.map((l) => `
         <div class="card">
           <div class="item-head">
             <strong style="font-size:13px;">${esc(l.action)}</strong>
             <span class="item-meta">${fmtDateTime(l.created_at)}</span>
           </div>
           <div class="item-meta">
-            Oleh: <strong>${esc(l.actor)}</strong> (${esc((l.role || 'system').toUpperCase())}) · Entitas: <code>${esc(l.entity)}</code><br/>
+            Oleh: <strong>${esc(l.actor)}</strong> <span class="badge ${(l.role || '') === 'admin' ? 'b-menunggu' : (l.role || '') === 'sachou' ? 'b-lunas' : 'b-batal'}" style="font-size:9.5px;padding:1px 6px;">${esc((l.role || 'system').toUpperCase())}</span> · Entitas: <code>${esc(l.entity)}</code><br/>
             ${esc(l.reason || '')}<br/>
             <span style="font-size:10px;color:#94A3B8;">hash: <code>${esc((l.hash || '').slice(0, 12))}</code> ← prev: <code>${esc((l.prev_hash || '').slice(0, 12))}</code></span>
           </div>
         </div>
-      `).join('')}
+      `).join('') || '<div class="card empty">Belum ada catatan Audit Log untuk filter role ini.</div>'}
     `;
+
+    container.querySelectorAll('[data-af]').forEach((b) => {
+      b.onclick = () => { ui.auditRoleFilter = b.dataset.af; renderAuditLogs(container); };
+    });
+    const syncBtn = container.querySelector('#btn-audit-sync');
+    if (syncBtn) syncBtn.onclick = async () => {
+      const ok = await cloudPullState(false);
+      if (ok) { toast('Audit Log & data online berhasil disinkronkan!', 'success'); renderAuditLogs(container); }
+    };
   }
 
   // ===================== MAIN SHELL =====================
@@ -3156,5 +3423,10 @@
     });
   }
 
+  window.addEventListener('focus', () => {
+    if (isCloudEnabled()) cloudPullState(true);
+  });
+
+  startCloudSyncLoop();
   render();
 })();
