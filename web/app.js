@@ -440,7 +440,7 @@
   const ui = {
     tab: 'home',
     month: '2026-12',
-    studentFilter: { search: '', class_id: '', entry_year: '' },
+    studentFilter: { search: '', class_id: '', entry_year: '', show_archived: false },
     studentDetailId: null,
     studentDetailTab: 'invoices',
     reportTab: 'monthly-variance',
@@ -505,6 +505,7 @@
       const diff = inv.target_amount - inv.paid_amount;
       if (diff > 0) {
         const st = getStudent(inv.student_id);
+        if (st?.deleted_at) continue;
         const cls = getClass(st?.class_id);
         const msg = `Halo ${st.full_name}, pengingat pembayaran dari LPK untuk ${inv.stage_label}: target ${rupiah(inv.target_amount)}, sudah masuk ${rupiah(inv.paid_amount)}, kekurangan ${rupiah(diff)} (jatuh tempo ${fmtDate(inv.due_date)}). Jika sudah transfer manual, mohon kirim bukti transfer ke WhatsApp ini. Terima kasih.`;
         shortfall.push({
@@ -988,7 +989,7 @@
         <div class="kv-row"><span>${isMinus ? 'Selisih / Minus Bulan Ini' : 'Selisih Bulan Ini'}</span><strong class="${isMinus ? 'text-danger' : 'text-success'}">${signedRupiah(mv.variance)}</strong></div>
         <div style="border-top:1px solid #E2E8F0;margin:6px 0;"></div>
         <div class="kv-row"><span>Arus Kas Masuk Bersih (Net)</span><strong>${rupiah(mv.cashNet)}</strong></div>
-        <div class="kv-row"><span>Biaya MDR / VA Midtrans</span><strong class="text-muted">${rupiah(mv.feeTotal)}</strong></div>
+        <div class="kv-row"><span>Biaya MDR / VA DOKU</span><strong class="text-muted">${rupiah(mv.feeTotal)}</strong></div>
         <div class="progress-track">
           <div class="progress-fill" style="width:${pct}%;background:${isMinus ? '#EF4444' : '#10B981'}"></div>
         </div>
@@ -1842,6 +1843,10 @@
             <select id="st-year"><option value="">Semua Tahun</option>${years.map((y) => `<option value="${y}" ${Number(f.entry_year) === y ? 'selected' : ''}>${y}</option>`).join('')}</select>
           </div>
         </div>
+        <label style="display:flex;align-items:center;gap:6px;margin-top:8px;font-size:12.5px;color:#475569;cursor:pointer;">
+          <input type="checkbox" id="st-show-archived" ${f.show_archived ? 'checked' : ''} style="width:auto;"/>
+          Tampilkan siswa yang sudah dihapus / diarsipkan (${db.students.filter((s) => s.deleted_at).length})
+        </label>
       </div>
 
       <div id="st-list-wrap"></div>
@@ -1853,6 +1858,7 @@
     const drawStudentList = () => {
       const q = (f.search || '').trim().toLowerCase();
       const list = db.students.filter((st) => {
+        if (!f.show_archived && st.deleted_at) return false;
         if (f.class_id && st.class_id !== Number(f.class_id)) return false;
         if (f.entry_year && st.entry_year !== Number(f.entry_year)) return false;
         if (q && !`${st.full_name} ${st.nis} ${st.phone || ''}`.toLowerCase().includes(q)) return false;
@@ -1864,21 +1870,22 @@
         const invs = db.invoices.filter((i) => i.student_id === st.id && i.status !== 'batal');
         const paid = invs.reduce((a, i) => a + i.paid_amount, 0);
         const rem = invs.reduce((a, i) => a + remaining(i), 0);
+        const isArchived = Boolean(st.deleted_at);
         return `
-          <div class="card" style="cursor:pointer;" data-open-student="${st.id}">
+          <div class="card" style="cursor:pointer;${isArchived ? 'opacity:0.72;background:#F8FAFC;border-style:dashed;' : ''}" data-open-student="${st.id}">
             <div class="item-head">
               <div>
-                <div class="item-title">${esc(st.full_name)}</div>
-                <div class="item-meta">${esc(st.nis)} · ${esc(cls?.name || '-')} · Masuk ${st.entry_year}</div>
+                <div class="item-title">${esc(st.full_name)} ${isArchived ? '<span class="badge b-batal">Arsip / Keluar</span>' : ''}</div>
+                <div class="item-meta">${esc(st.nis)} · ${esc(cls?.name || '-')} · Masuk ${st.entry_year}${isArchived ? ` · Dihapus: ${fmtDate(st.deleted_at)}` : ''}</div>
               </div>
-              ${st.status === 'dapat_job' ? `<span class="badge b-job">Dapat Job</span>` : `<span class="badge b-belum_bayar">Belajar</span>`}
+              ${isArchived ? `<span class="badge b-batal">Nonaktif</span>` : (st.status === 'dapat_job' ? `<span class="badge b-job">Dapat Job</span>` : `<span class="badge b-belum_bayar">Belajar</span>`)}
             </div>
             <div class="item-meta" style="margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
               <span>
                 Masuk: <strong class="text-success">${rupiah(paid)}</strong> · Sisa: <strong class="${rem > 0 ? 'text-danger' : 'text-success'}">${rupiah(rem)}</strong>
                 ${st.placement ? ` · ${esc(st.placement.company_name)} (${esc(statusLabel(st.placement.coe_status))})` : ''}
               </span>
-              ${rem > 0 ? `<button class="btn btn-sm btn-success" data-wa-student="${st.id}" style="padding:4px 10px;font-size:11.5px;">📲 Tagih WA</button>` : `<span class="badge b-lunas">Lunas</span>`}
+              ${isArchived ? `<span class="text-muted" style="font-size:11.5px;">Riwayat tetap tersimpan</span>` : (rem > 0 ? `<button class="btn btn-sm btn-success" data-wa-student="${st.id}" style="padding:4px 10px;font-size:11.5px;">📲 Tagih WA</button>` : `<span class="badge b-lunas">Lunas</span>`)}
             </div>
           </div>
         `;
@@ -1900,6 +1907,7 @@
     container.querySelector('#st-search').oninput = (e) => { f.search = e.target.value; drawStudentList(); };
     container.querySelector('#st-class').onchange = (e) => { f.class_id = e.target.value; drawStudentList(); };
     container.querySelector('#st-year').onchange = (e) => { f.entry_year = e.target.value; drawStudentList(); };
+    container.querySelector('#st-show-archived').onchange = (e) => { f.show_archived = e.target.checked; drawStudentList(); };
     container.querySelector('#btn-add-student').onclick = showAddStudentModal;
     container.querySelector('#btn-import-students').onclick = showImportStudentsModal;
     container.querySelector('#btn-scan-qr-inline').onclick = showQrScannerModal;
@@ -2162,6 +2170,67 @@
     });
   }
 
+  function showArchiveStudentModal(st) {
+    if (!requireSachou('Hapus / Arsipkan Siswa')) return;
+    const paidCount = db.payments.filter((p) => p.student_id === st.id && p.status === 'paid').length;
+    const paidSum = db.payments.filter((p) => p.student_id === st.id && p.status === 'paid').reduce((a, p) => a + p.gross_amount, 0);
+
+    openModal(`
+      <div class="modal-header">
+        <h3>🗑️ Hapus / Arsipkan Siswa</h3>
+        <button class="btn btn-sm btn-outline" data-close>Tutup</button>
+      </div>
+      <div class="card" style="background:#FFFBEB;border-color:#FDE68A;margin-bottom:10px;padding:10px 12px;">
+        <div style="font-size:12.5px;color:#92400E;">
+          <strong>Aman untuk Laporan Keuangan:</strong> Siswa akan disembunyikan dari daftar aktif, tetapi <strong>seluruh riwayat pembayaran (${paidCount} transaksi · ${rupiah(paidSum)}) dan laporan tetap tersimpan utuh</strong> dan tidak dihapus.
+        </div>
+      </div>
+      <div class="proof-meta" style="margin-bottom:10px;">
+        <div class="kv-row"><span>Nama Siswa</span><strong>${esc(st.full_name)}</strong></div>
+        <div class="kv-row"><span>NIS</span><strong>${esc(st.nis)}</strong></div>
+        <div class="kv-row"><span>Kelas</span><strong>${esc(getClass(st.class_id)?.name || '-')} (${st.entry_year})</strong></div>
+      </div>
+      <form id="archive-st-form">
+        <div class="field">
+          <label>Alasan Penghapusan / Nonaktif (Wajib) *</label>
+          <input id="ar-reason" required minlength="3" placeholder="cth: Sudah keluar / mengundurkan diri / pindah LPK"/>
+        </div>
+        <label style="display:flex;align-items:flex-start;gap:8px;font-size:12px;margin-bottom:12px;cursor:pointer;">
+          <input type="checkbox" id="ar-confirm" style="width:auto;margin-top:2px;" required/>
+          <span>Saya mengerti siswa ini dihapus dari daftar aktif, sementara riwayat pembayarannya tetap ada di laporan.</span>
+        </label>
+        <button class="btn btn-danger btn-block" type="submit">🗑️ Hapus dari Daftar Aktif</button>
+      </form>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      el.querySelector('#archive-st-form').onsubmit = (e) => {
+        e.preventDefault();
+        const reason = el.querySelector('#ar-reason').value.trim();
+        if (reason.length < 3) { toast('Isi alasan minimal 3 karakter.', 'error'); return; }
+        st.deleted_at = new Date().toISOString();
+        st.deleted_reason = reason;
+        st.deleted_by = session.user.name;
+        st.status = 'nonaktif';
+
+        // Batalkan hanya tagihan yang belum ada pembayaran sama sekali agar tidak muncul di minus/tunggakan aktif.
+        // Tagihan yang sudah pernah dibayar & seluruh transaksi db.payments TIDAK disentuh.
+        db.invoices
+          .filter((i) => i.student_id === st.id && i.paid_amount === 0 && i.status !== 'batal')
+          .forEach((i) => {
+            i.status = 'batal';
+            i.cancelled_reason = `Siswa dihapus/keluar: ${reason}`;
+          });
+
+        addAudit('student.archived', st.nis, `${st.full_name} diarsipkan (riwayat tetap tersimpan) — ${reason}`);
+        saveState();
+        closeModal();
+        ui.studentDetailId = null;
+        toast(`Siswa ${st.full_name} dihapus dari daftar aktif. Riwayat pembayaran tetap aman di laporan.`, 'success');
+        render();
+      };
+    });
+  }
+
   function renderStudentDetail(container, stId) {
     const st = getStudent(stId);
     if (!st) { ui.studentDetailId = null; render(); return; }
@@ -2174,14 +2243,25 @@
     const directWa = waUrl(st.phone, `Halo ${st.full_name}, ini pesan dari Tim Keuangan LPK.`);
 
     const totalRem = Math.max(0, totalTarget - totalPaid);
+    const isArchived = Boolean(st.deleted_at);
 
     container.innerHTML = `
       <div class="btn-row" style="margin-bottom:10px;flex-wrap:wrap;">
         <button class="btn btn-sm btn-outline" id="btn-back-list">← Kembali</button>
         <button class="btn btn-sm btn-outline-primary" id="btn-edit-student">✏️ Edit Data Siswa</button>
-        ${totalRem > 0 ? `<button class="btn btn-sm btn-success" id="btn-wa-bill-student">📲 Tagih via WA</button>` : ''}
-        ${totalRem === 0 && directWa ? `<a class="btn btn-sm btn-success" href="${esc(directWa)}" target="_blank" rel="noopener">WhatsApp Siswa</a>` : ''}
+        ${!isArchived && totalRem > 0 ? `<button class="btn btn-sm btn-success" id="btn-wa-bill-student">📲 Tagih via WA</button>` : ''}
+        ${!isArchived && totalRem === 0 && directWa ? `<a class="btn btn-sm btn-success" href="${esc(directWa)}" target="_blank" rel="noopener">WhatsApp Siswa</a>` : ''}
+        ${!isArchived && isSachou() ? `<button class="btn btn-sm btn-outline-danger" id="btn-archive-student">🗑️ Hapus Siswa</button>` : ''}
+        ${isArchived && isSachou() ? `<button class="btn btn-sm btn-outline-primary" id="btn-restore-student">↩️ Pulihkan Siswa</button>` : ''}
       </div>
+      ${isArchived ? `
+        <div class="card" style="background:#FEF2F2;border-color:#FECACA;margin-bottom:10px;padding:10px 12px;">
+          <div style="font-size:12.5px;color:#991B1B;">
+            <strong>Siswa Telah Dihapus / Diarsipkan</strong> (${fmtDate(st.deleted_at)} oleh ${esc(st.deleted_by || 'Sachou')})<br/>
+            Alasan: ${esc(st.deleted_reason || '-')} · <em>Seluruh riwayat pembayaran di bawah tetap tersimpan untuk laporan.</em>
+          </div>
+        </div>
+      ` : ''}
 
       <div class="card">
         <div class="item-head">
@@ -2210,6 +2290,22 @@
     container.querySelector('#btn-edit-student').onclick = () => showEditStudentModal(st);
     const waBillBtn = container.querySelector('#btn-wa-bill-student');
     if (waBillBtn) waBillBtn.onclick = () => showWaBillingModal(st, null);
+    const archBtn = container.querySelector('#btn-archive-student');
+    if (archBtn) archBtn.onclick = () => showArchiveStudentModal(st);
+    const restBtn = container.querySelector('#btn-restore-student');
+    if (restBtn) {
+      restBtn.onclick = () => {
+        if (!requireSachou('Pulihkan Siswa')) return;
+        delete st.deleted_at;
+        delete st.deleted_reason;
+        delete st.deleted_by;
+        st.status = 'aktif';
+        addAudit('student.restored', st.nis, `${st.full_name} dipulihkan ke daftar siswa aktif`);
+        saveState();
+        toast(`Siswa ${st.full_name} berhasil dipulihkan!`, 'success');
+        render();
+      };
+    }
     container.querySelectorAll('[data-dtab]').forEach((b) => {
       b.onclick = () => { ui.studentDetailTab = b.dataset.dtab; renderStudentDetail(container, stId); };
     });
@@ -2247,7 +2343,7 @@
             ${inv.status !== 'batal' ? `
               <div class="btn-row" style="margin-top:10px;">
                 ${inv.status !== 'lunas' ? `<button class="btn btn-sm btn-primary" data-man-inv="${inv.id}">+ Input Transfer Manual</button>` : ''}
-                ${inv.status !== 'lunas' ? `<button class="btn btn-sm btn-outline-primary" data-gw-inv="${inv.id}">QRIS / VA Midtrans</button>` : ''}
+                ${inv.status !== 'lunas' ? `<button class="btn btn-sm btn-outline-primary" data-gw-inv="${inv.id}">QRIS / VA DOKU</button>` : ''}
                 ${inv.status !== 'lunas' ? `<button class="btn btn-sm btn-success" data-wa-inv="${inv.id}">📲 WA Tagih</button>` : ''}
                 ${isSachou() ? `
                   <button class="btn btn-sm btn-outline" data-edit-inv="${inv.id}">Atur Nominal</button>
@@ -2459,8 +2555,13 @@
     const rem = remaining(inv);
     let method = rem <= CFG.qrisMaxAmount ? 'qris' : 'virtual_account';
     openModal(`
-      <div class="modal-header"><h3>Buat QRIS / VA Midtrans</h3><button class="btn btn-sm btn-outline" data-close>Tutup</button></div>
-      <div class="item-meta">Kirim gambar QRIS atau nomor VA ke WhatsApp siswa agar pembayaran dari DANA / SeaBank terdeteksi otomatis.</div>
+      <div class="modal-header"><h3>Buat QRIS / VA DOKU</h3><button class="btn btn-sm btn-outline" data-close>Tutup</button></div>
+      <div class="card" style="background:#EFF6FF;border-color:#BFDBFE;margin-bottom:10px;padding:8px 12px;">
+        <div style="font-size:12px;color:#1E3A8A;">
+          <strong>Payment Gateway: DOKU</strong> — Pengaturan Client ID / Secret Key DOKU menyusul. Sementara berjalan dalam mode simulasi/persiapan.
+        </div>
+      </div>
+      <div class="item-meta">Kirim gambar QRIS atau nomor VA DOKU ke WhatsApp siswa agar pembayaran dari DANA / SeaBank / m-Banking terdeteksi otomatis.</div>
       <div class="field" style="margin-top:8px;"><label>Nominal (Rp)</label><input id="gw-amt" type="number" min="1000" max="${rem}" value="${rem}"/></div>
       <div id="gw-opts"></div>
       <div id="gw-bank-wrap" class="field hidden"><label>Bank VA</label><select id="gw-bank"><option value="bca">BCA VA</option><option value="bni">BNI VA</option><option value="bri">BRI VA</option><option value="mandiri">Mandiri Bill</option><option value="permata">Permata VA</option></select></div>
@@ -2482,7 +2583,7 @@
           </div>
           <div class="pay-option ${method === 'virtual_account' ? 'selected' : ''}" data-m="virtual_account">
             <input type="radio" ${method === 'virtual_account' ? 'checked' : ''}/>
-            <div><strong>Virtual Account Midtrans</strong><div class="item-meta">Cocok untuk Phase Job Rp25jt / Rp30jt</div></div>
+            <div><strong>Virtual Account DOKU</strong><div class="item-meta">Cocok untuk Phase Job Rp25jt / Rp30jt</div></div>
           </div>
         `;
         bankWrap.classList.toggle('hidden', method !== 'virtual_account');
@@ -2500,9 +2601,9 @@
         const bank = method === 'virtual_account' ? el.querySelector('#gw-bank').value : null;
         const p = {
           id: pid, payment_number: `PAY-2026-${String(pid).padStart(6, '0')}`, order_id: orderId,
-          invoice_id: inv.id, student_id: inv.student_id, method, channel: method === 'qris' ? 'midtrans_qris' : `${bank}_va`,
+          invoice_id: inv.id, student_id: inv.student_id, method, channel: method === 'qris' ? 'doku_qris' : `doku_${bank}_va`,
           gross_amount: amt, gateway_fee: fee, net_amount: amt - fee, status: 'pending', paid_at: null,
-          reference_number: `MT-${orderId}`,
+          reference_number: `DOKU-${orderId}`,
           qr_string: method === 'qris' ? `000201010212LPK-QRIS-${orderId}-${amt}` : null,
           va_number: method === 'virtual_account' ? `3901${String(Math.floor(1000000000 + Math.random() * 8999999999))}` : null,
           va_bank: bank, input_by: session.user.name, verified_by: null,
@@ -2530,7 +2631,7 @@
             };
           }
           m2.querySelector('#gw-sim').onclick = () => {
-            p.status = 'paid'; p.paid_at = new Date().toISOString(); p.verified_by = 'Otomatis (Midtrans Webhook)';
+            p.status = 'paid'; p.paid_at = new Date().toISOString(); p.verified_by = 'Otomatis (DOKU Webhook)';
             p.receipt_number = `KWT/LPK/2026/12/${String(p.id).padStart(5, '0')}`; p.verification_code = uuid();
             syncInvoice(inv);
             addAudit('payment.webhook_paid', p.payment_number, `Settlement otomatis ${rupiah(amt)}`);

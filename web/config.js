@@ -8,6 +8,9 @@ window.LPK_CONFIG = {
   environment: 'production',
   authSalt: 'TEC-LPK-2026-AUTH:',
   qrisMaxAmount: 10000000, // Batas maksimal QRIS Bank Indonesia
+  paymentGateway: 'DOKU',
+  dokuEnvironment: 'sandbox',
+  dokuStatus: 'menunggu_konfigurasi',
   defaultApiBaseUrl: '',
   storageKeyState: 'lpk_tec_prod_state_v1',
   storageKeySession: 'lpk_tec_prod_session_v1',
