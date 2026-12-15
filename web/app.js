@@ -435,6 +435,7 @@
     pushTimer: null,
     pollTimer: null,
     inFlight: false,
+    pendingPush: false,
   };
 
   function getCloudCfg() {
@@ -462,7 +463,7 @@
   }
 
   async function cloudPullState(silent = true) {
-    if (!isCloudEnabled() || cloud.inFlight) return false;
+    if (!isCloudEnabled() || cloud.inFlight || (silent && cloud.pendingPush)) return false;
     const { url, stateId } = getCloudCfg();
     cloud.inFlight = true;
     try {
@@ -560,6 +561,7 @@
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       localStorage.setItem(CFG.storageKeyState, JSON.stringify(db));
+      cloud.pendingPush = false;
       cloud.status = 'synced';
       cloud.lastSyncAt = new Date().toISOString();
       cloud.lastError = null;
@@ -599,8 +601,9 @@
 
   function scheduleCloudPush() {
     if (!isCloudEnabled()) return;
+    cloud.pendingPush = true;
     clearTimeout(cloud.pushTimer);
-    cloud.pushTimer = setTimeout(() => { cloudPushState(false); }, 300);
+    cloud.pushTimer = setTimeout(() => { cloudPushState(false); }, 60);
   }
 
   function startCloudSyncLoop() {
@@ -640,18 +643,80 @@
     return true;
   };
 
+  const UI_STORAGE_KEY = 'lpk_tec_prod_ui_v1';
+  const savedUi = (() => {
+    try { return JSON.parse(localStorage.getItem(UI_STORAGE_KEY) || '{}') || {}; } catch (_) { return {}; }
+  })();
+  const validTabs = ['home', 'students', 'verify', 'reports', 'audit'];
+  const hashTab = (() => {
+    try {
+      const h = (window.location.hash || '').replace(/^#/, '').split('?')[0];
+      return validTabs.includes(h) ? h : null;
+    } catch (_) { return null; }
+  })();
+
   const ui = {
-    tab: 'home',
-    month: '2026-12',
+    tab: hashTab || (validTabs.includes(savedUi.tab) ? savedUi.tab : 'home'),
+    month: typeof savedUi.month === 'string' && /^\d{4}-\d{2}$/.test(savedUi.month) ? savedUi.month : '2026-12',
     studentFilter: { search: '', class_id: '', entry_year: '', entry_month: '', show_archived: false },
-    studentDetailId: null,
-    studentDetailTab: 'invoices',
-    reportTab: 'monthly-variance',
-    auditRoleFilter: 'all',
+    studentDetailId: savedUi.studentDetailId ? Number(savedUi.studentDetailId) : null,
+    studentDetailTab: savedUi.studentDetailTab || 'invoices',
+    reportTab: savedUi.reportTab || 'monthly-variance',
+    auditRoleFilter: savedUi.auditRoleFilter || 'all',
     reportFilter: { class_id: '', entry_year: '', method: '', date_from: '', date_to: '' },
     apiUrl: localStorage.getItem(CFG.storageKeyApiUrl) || CFG.defaultApiBaseUrl || '',
     installBannerDismissed: false,
   };
+
+  function saveUiState() {
+    try {
+      localStorage.setItem(UI_STORAGE_KEY, JSON.stringify({
+        tab: ui.tab,
+        month: ui.month,
+        studentDetailId: ui.studentDetailId,
+        studentDetailTab: ui.studentDetailTab,
+        reportTab: ui.reportTab,
+        auditRoleFilter: ui.auditRoleFilter,
+      }));
+      if (window.history?.replaceState) {
+        const nextHash = `#${ui.tab}${ui.tab === 'students' && ui.studentDetailId ? `?id=${ui.studentDetailId}` : ''}`;
+        if (window.location.hash !== nextHash) {
+          window.history.replaceState(null, '', nextHash);
+        }
+      }
+    } catch (_) {}
+  }
+
+  function createJobInvoicesForStudent(st, phase1Amt = 25000000, phase2Amt = 30000000) {
+    const p1 = Number(phase1Amt || 0);
+    const p2 = Number(phase2Amt || 0);
+    const created = [];
+    if (p1 > 0) {
+      const invId = nextId(db.invoices);
+      const inv = {
+        id: invId, invoice_number: `INV-JOB-2026-${String(invId).padStart(6, '0')}`,
+        student_id: st.id, payment_type: 'job', stage_number: 1,
+        stage_label: 'Phase 1 - Awal Dapat Job / Matching',
+        base_amount: p1, discount_amount: 0, target_amount: p1, paid_amount: 0,
+        due_date: new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10), status: 'belum_bayar',
+      };
+      db.invoices.push(inv);
+      created.push(inv);
+    }
+    if (p2 > 0) {
+      const invId = nextId(db.invoices);
+      const inv = {
+        id: invId, invoice_number: `INV-JOB-2026-${String(invId).padStart(6, '0')}`,
+        student_id: st.id, payment_type: 'job', stage_number: 2,
+        stage_label: 'Phase 2 - Pelunasan Saat COE Turun',
+        base_amount: p2, discount_amount: 0, target_amount: p2, paid_amount: 0,
+        due_date: new Date(Date.now() + 60 * 86400000).toISOString().slice(0, 10), status: 'belum_bayar',
+      };
+      db.invoices.push(inv);
+      created.push(inv);
+    }
+    return created;
+  }
 
   const addAudit = (action, entity, reason) => {
     // Sinkronkan rantai audit terbaru dari storage agar multi-tab di browser yang sama tidak menimpa/memutus hash
@@ -1180,7 +1245,7 @@
             <div class="field"><label>Supabase Anon Key</label><input id="cc-key" placeholder="eyJhbGciOi..." value="${esc(getCloudCfg().anonKey)}"/></div>
             <div class="btn-row" style="gap:6px;flex-wrap:wrap;">
               <button class="btn btn-primary btn-sm" type="submit" style="flex:2;">Simpan &amp; Sinkronkan</button>
-              ${isCloudEnabled() ? `<button class="btn btn-outline btn-sm" type="button" id="cc-sync-now">↻ Sync</button><button class="btn btn-outline-danger btn-sm" type="button" id="cc-clear">Putus</button>` : ''}
+              ${isCloudEnabled() ? `<button class="btn btn-outline btn-sm" type="button" id="cc-sync-now">↻ Tarik</button><button class="btn btn-success btn-sm" type="button" id="cc-push-now">⬆ Push Semua</button><button class="btn btn-outline-danger btn-sm" type="button" id="cc-clear">Putus</button>` : ''}
             </div>
           </form>
         </div>
@@ -1207,6 +1272,15 @@
         if (syncNow) syncNow.onclick = async () => {
           const ok = await cloudPullState(false);
           if (ok) { toast('Sinkronisasi online berhasil!', 'success'); render(); }
+        };
+        const pushNow = el.querySelector('#cc-push-now');
+        if (pushNow) pushNow.onclick = async () => {
+          if (!confirm(`Upload seluruh data lokal (${db.students.length} siswa, ${db.invoices.length} tagihan, ${db.payments.length} pembayaran, ${db.auditLogs.length} audit log) ke Supabase sekarang?`)) return;
+          const ok = await cloudPushState(true);
+          if (ok) {
+            toast(`Berhasil upload semua data ke Supabase (${db.students.length} siswa, ${db.payments.length} transaksi)!`, 'success');
+            render();
+          }
         };
         const clearBtn = el.querySelector('#cc-clear');
         if (clearBtn) clearBtn.onclick = () => {
@@ -2423,40 +2497,98 @@
       <form id="add-st-form">
         <div class="form-grid">
           <div class="field"><label>NIS *</label><input id="ns-nis" required placeholder="LPK2026-010"/></div>
+          <div class="field"><label>Bulan Masuk</label>
+            <select id="ns-month">
+              <option value="">-- Pilih Bulan --</option>
+              ${MONTH_NAMES.slice(1).map((m, i) => `<option value="${i + 1}" ${i + 1 === 12 ? 'selected' : ''}>${m}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label>Nama Lengkap *</label><input id="ns-name" required/></div>
           <div class="field"><label>Tahun Masuk *</label><input id="ns-year" type="number" required value="2026"/></div>
         </div>
-        <div class="field"><label>Nama Lengkap *</label><input id="ns-name" required/></div>
         <div class="form-grid">
           <div class="field"><label>Kelas *</label><select id="ns-class">${db.classes.map((c) => `<option value="${c.id}">${esc(c.name)} (${c.entry_year})</option>`).join('')}</select></div>
           <div class="field"><label>No. HP / WA</label><input id="ns-phone" placeholder="0812..."/></div>
         </div>
-        <p class="item-meta">Otomatis menerbitkan paket pembelajaran Rp5.500.000 (DP Rp1.500.000 + 3 cicilan).</p>
+        <div class="field">
+          <label>Jenis / Status Siswa (Tagihan Otomatis)</label>
+          <select id="ns-type">
+            <option value="aktif">Belajar LPK — otomatis Rp5.500.000 (DP Rp1,5jt + 3 cicilan)</option>
+            <option value="dapat_job">Sudah Matching / Dapat Job — otomatis Rp25jt + Rp30jt</option>
+          </select>
+        </div>
+        <div id="ns-job-fields" style="display:none;background:#ECFDF5;border:1px solid #A7F3D0;border-radius:10px;padding:10px;margin-bottom:10px;">
+          <div style="font-size:12px;font-weight:700;color:#065F46;margin-bottom:6px;">Nominal Otomatis Matching Job (bisa disesuaikan)</div>
+          <div class="form-grid">
+            <div class="field" style="margin:0;"><label>Phase 1 - Awal Job (Rp)</label><input id="ns-job-p1" type="number" min="0" value="25000000"/></div>
+            <div class="field" style="margin:0;"><label>Phase 2 - Saat COE Turun (Rp)</label><input id="ns-job-p2" type="number" min="0" value="30000000"/></div>
+          </div>
+          <div class="form-grid" style="margin-top:6px;">
+            <div class="field" style="margin:0;"><label>Perusahaan / Kaisha</label><input id="ns-company" placeholder="Opsional"/></div>
+            <div class="field" style="margin:0;"><label>Kumiai / SO</label><input id="ns-kumiai" placeholder="Opsional"/></div>
+          </div>
+        </div>
+        <p class="item-meta" id="ns-hint">Otomatis menerbitkan paket pembelajaran Rp5.500.000 (DP Rp1.500.000 + 3 cicilan).</p>
         <button class="btn btn-primary btn-block" type="submit">Simpan & Terbitkan Tagihan</button>
       </form>
     `, (el) => {
       el.querySelector('[data-close]').onclick = closeModal;
+      const typeSel = el.querySelector('#ns-type');
+      const jobBox = el.querySelector('#ns-job-fields');
+      const hintEl = el.querySelector('#ns-hint');
+      typeSel.onchange = () => {
+        const isJob = typeSel.value === 'dapat_job';
+        jobBox.style.display = isJob ? 'block' : 'none';
+        hintEl.textContent = isJob
+          ? 'Otomatis menerbitkan 2 tagihan Matching Job: Phase 1 (Awal Job) + Phase 2 (Saat COE Turun).'
+          : 'Otomatis menerbitkan paket pembelajaran Rp5.500.000 (DP Rp1.500.000 + 3 cicilan).';
+      };
+
       el.querySelector('#add-st-form').onsubmit = (e) => {
         e.preventDefault();
         const id = nextId(db.students);
+        const isJob = typeSel.value === 'dapat_job';
         const st = {
           id, nis: el.querySelector('#ns-nis').value.trim(), full_name: el.querySelector('#ns-name').value.trim(),
           phone: el.querySelector('#ns-phone').value.trim(), class_id: Number(el.querySelector('#ns-class').value),
-          entry_year: Number(el.querySelector('#ns-year').value), status: 'aktif', qr_token: uuid(), placement: null,
+          entry_month: el.querySelector('#ns-month').value ? Number(el.querySelector('#ns-month').value) : null,
+          entry_year: Number(el.querySelector('#ns-year').value), status: isJob ? 'dapat_job' : 'aktif',
+          qr_token: uuid(),
+          placement: isJob ? {
+            company_name: el.querySelector('#ns-company').value.trim() || 'Matching Job',
+            kumiai_name: el.querySelector('#ns-kumiai').value.trim() || '-',
+            so_name: CFG.companyName,
+            placement_location: 'Jepang',
+            uses_dana_talang: false,
+            dana_talang_provider: null,
+            dana_talang_amount: null,
+            coe_status: 'proses',
+            coe_issued_at: null,
+          } : null,
         };
         db.students.push(st);
-        [[0, 'DP / Awal Pembelajaran', 1500000, 7], [1, 'Cicilan Tahap 1', 1500000, 30], [2, 'Cicilan Tahap 2', 1500000, 60], [3, 'Cicilan Tahap 3', 1000000, 90]].forEach(([stage, label, amt, days]) => {
-          const invId = nextId(db.invoices);
-          db.invoices.push({
-            id: invId, invoice_number: `INV-2026-${String(invId).padStart(6, '0')}`,
-            student_id: id, payment_type: 'pembelajaran', stage_number: stage, stage_label: label,
-            base_amount: amt, discount_amount: 0, target_amount: amt, paid_amount: 0,
-            due_date: new Date(Date.now() + days * 86400000).toISOString().slice(0, 10), status: 'belum_bayar',
+        if (isJob) {
+          const p1 = Number(el.querySelector('#ns-job-p1').value || 25000000);
+          const p2 = Number(el.querySelector('#ns-job-p2').value || 30000000);
+          createJobInvoicesForStudent(st, p1, p2);
+          addAudit('student.created', `student #${id}`, `Tambah siswa Matching Job ${st.full_name} + tagihan otomatis (${rupiah(p1)} + ${rupiah(p2)})`);
+        } else {
+          [[0, 'DP / Awal Pembelajaran', 1500000, 7], [1, 'Cicilan Tahap 1', 1500000, 30], [2, 'Cicilan Tahap 2', 1500000, 60], [3, 'Cicilan Tahap 3', 1000000, 90]].forEach(([stage, label, amt, days]) => {
+            const invId = nextId(db.invoices);
+            db.invoices.push({
+              id: invId, invoice_number: `INV-2026-${String(invId).padStart(6, '0')}`,
+              student_id: id, payment_type: 'pembelajaran', stage_number: stage, stage_label: label,
+              base_amount: amt, discount_amount: 0, target_amount: amt, paid_amount: 0,
+              due_date: new Date(Date.now() + days * 86400000).toISOString().slice(0, 10), status: 'belum_bayar',
+            });
           });
-        });
-        addAudit('student.created', `student #${id}`, `Tambah siswa ${st.full_name} + paket pembelajaran Rp5,5jt`);
+          addAudit('student.created', `student #${id}`, `Tambah siswa ${st.full_name} + paket pembelajaran Rp5,5jt`);
+        }
         saveState();
         closeModal();
-        toast('Siswa & tagihan otomatis dibuat!', 'success');
+        toast(isJob ? 'Siswa Matching Job & tagihan otomatis dibuat!' : 'Siswa & tagihan otomatis dibuat!', 'success');
         ui.studentDetailId = id;
         render();
       };
@@ -2498,11 +2630,23 @@
           </div>
         </div>
         <div class="field"><label>No. HP / WhatsApp</label><input id="es-phone" value="${esc(st.phone || '')}" placeholder="0812..."/></div>
+        <div id="es-auto-job-wrap" style="display:${st.status === 'dapat_job' && !db.invoices.some((i) => i.student_id === st.id && i.payment_type === 'job' && i.status !== 'batal') ? 'block' : 'none'};background:#ECFDF5;border:1px solid #A7F3D0;border-radius:10px;padding:9px 10px;margin-bottom:10px;">
+          <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:#065F46;cursor:pointer;margin:0;">
+            <input type="checkbox" id="es-auto-job" checked style="width:auto;"/>
+            <span>Otomatis buat tagihan Matching Job (<strong>Rp25.000.000</strong> + <strong>Rp30.000.000</strong>)</span>
+          </label>
+        </div>
         <div class="field"><label>Alasan Perubahan (untuk Audit Log)</label><input id="es-reason" required minlength="3" placeholder="cth: Salah input kelas saat import"/></div>
         <button class="btn btn-primary btn-block" type="submit">Simpan Perubahan Data Siswa</button>
       </form>
     `, (el) => {
       el.querySelector('[data-close]').onclick = closeModal;
+      const stSel = el.querySelector('#es-status');
+      const autoJobWrap = el.querySelector('#es-auto-job-wrap');
+      const hasJobInv = db.invoices.some((i) => i.student_id === st.id && i.payment_type === 'job' && i.status !== 'batal');
+      stSel.onchange = () => {
+        autoJobWrap.style.display = (stSel.value === 'dapat_job' && !hasJobInv) ? 'block' : 'none';
+      };
       el.querySelector('#edit-st-form').onsubmit = (e) => {
         e.preventDefault();
         const oldClass = getClass(st.class_id)?.name || '-';
@@ -2515,10 +2659,21 @@
         st.class_id = newClassId;
         st.entry_month = el.querySelector('#es-month').value ? Number(el.querySelector('#es-month').value) : null;
         st.entry_year = Number(el.querySelector('#es-year').value);
-        st.status = el.querySelector('#es-status').value;
+        st.status = stSel.value;
         st.phone = el.querySelector('#es-phone').value.trim();
 
-        addAudit('student.updated', st.nis, `${st.full_name} (Kelas: ${oldClass} → ${newClass}, Masuk: ${entryPeriodLabel(st)}) — ${reason}`);
+        let autoJobNote = '';
+        if (st.status === 'dapat_job' && !hasJobInv && el.querySelector('#es-auto-job')?.checked) {
+          createJobInvoicesForStudent(st, 25000000, 30000000);
+          st.placement = st.placement || {
+            company_name: 'Matching Job', kumiai_name: '-', so_name: CFG.companyName,
+            placement_location: 'Jepang', uses_dana_talang: false, dana_talang_provider: null,
+            dana_talang_amount: null, coe_status: 'proses', coe_issued_at: null,
+          };
+          autoJobNote = ' + tagihan otomatis Matching Job (Rp25jt + Rp30jt)';
+        }
+
+        addAudit('student.updated', st.nis, `${st.full_name} (Kelas: ${oldClass} → ${newClass}, Masuk: ${entryPeriodLabel(st)})${autoJobNote} — ${reason}`);
         saveState();
         closeModal();
         toast('Data siswa berhasil diperbarui & tercatat di Audit Log!', 'success');
@@ -2669,7 +2824,13 @@
 
     const body = container.querySelector('#sd-body');
     if (ui.studentDetailTab === 'invoices') {
-      body.innerHTML = invs.map((inv) => {
+      const hasJobInv = activeInvs.some((i) => i.payment_type === 'job');
+      const addJobBtnHtml = (!isArchived && !hasJobInv) ? `
+        <div style="margin-bottom:10px;">
+          <button class="btn btn-sm btn-outline-primary btn-block" id="btn-gen-job-inv">+ Buat Tagihan Matching Job Otomatis (Rp25.000.000 + Rp30.000.000)</button>
+        </div>
+      ` : '';
+      body.innerHTML = addJobBtnHtml + invs.map((inv) => {
         const invPays = db.payments.filter((p) => p.invoice_id === inv.id);
         const remindWa = waUrl(st.phone, `Halo ${st.full_name}, pengingat LPK untuk ${inv.stage_label} (sisa ${rupiah(remaining(inv))}, jatuh tempo ${fmtDate(inv.due_date)}).`);
         return `
@@ -2712,6 +2873,23 @@
         `;
       }).join('');
 
+      const genJobBtn = body.querySelector('#btn-gen-job-inv');
+      if (genJobBtn) {
+        genJobBtn.onclick = () => {
+          if (!confirm(`Tambahkan tagihan otomatis Matching Job (Phase 1: Rp25.000.000 + Phase 2: Rp30.000.000) untuk ${st.full_name}?`)) return;
+          st.status = 'dapat_job';
+          st.placement = st.placement || {
+            company_name: 'Matching Job', kumiai_name: '-', so_name: CFG.companyName,
+            placement_location: 'Jepang', uses_dana_talang: false, dana_talang_provider: null,
+            dana_talang_amount: null, coe_status: 'proses', coe_issued_at: null,
+          };
+          createJobInvoicesForStudent(st, 25000000, 30000000);
+          addAudit('invoice.job_generated', st.nis, `Terbitkan tagihan otomatis Matching Job (Rp25jt + Rp30jt) untuk ${st.full_name}`);
+          saveState();
+          toast('Tagihan Matching Job otomatis ditambahkan!', 'success');
+          renderStudentDetail(container, stId);
+        };
+      }
       body.querySelectorAll('[data-sd-proof]').forEach((b) => { b.onclick = () => showProofModal(db.payments.find((p) => p.id === Number(b.dataset.sdProof)), true); });
       body.querySelectorAll('[data-sd-kwt]').forEach((b) => { b.onclick = () => printReceipt(db.payments.find((p) => p.id === Number(b.dataset.sdKwt))); });
       body.querySelectorAll('[data-sd-void]').forEach((b) => { b.onclick = () => voidPaidPaymentModal(db.payments.find((p) => p.id === Number(b.dataset.sdVoid))); });
@@ -3320,6 +3498,7 @@
   // ===================== MAIN SHELL =====================
   function render() {
     if (!session) { renderLogin(); return; }
+    saveUiState();
 
     const pendingVerify = db.payments.filter((p) => p.method === 'manual_transfer' && p.status === 'pending').length;
     const app = document.getElementById('app');
