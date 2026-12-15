@@ -450,6 +450,16 @@
   };
 
   const addAudit = (action, entity, reason) => {
+    // Sinkronkan rantai audit terbaru dari storage agar multi-tab di browser yang sama tidak menimpa/memutus hash
+    try {
+      const latestRaw = localStorage.getItem(CFG.storageKeyState);
+      if (latestRaw) {
+        const latestDb = JSON.parse(latestRaw);
+        if (Array.isArray(latestDb.auditLogs) && latestDb.auditLogs.length >= db.auditLogs.length) {
+          db.auditLogs = latestDb.auditLogs;
+        }
+      }
+    } catch (_) {}
     const prevHash = db.auditLogs[0]?.hash || 'GENESIS-00000000';
     const id = (db.auditLogs[0]?.id || 0) + 1;
     const actor = session?.user?.name || 'system';
@@ -2990,6 +3000,10 @@
             ${check.valid ? '✓ Integritas Valid' : '⚠ Hash Rusak'}
           </span>
         </div>
+        <div style="margin-top:8px;padding:7px 10px;border-radius:8px;background:#EFF6FF;border:1px solid #BFDBFE;font-size:11.5px;color:#1E3A8A;">
+          🔄 <strong>Sinkronisasi Tab Aktif:</strong> Semua perubahan &amp; audit log antar tab di browser ini otomatis tersinkronisasi.
+          ${!ui.apiUrl ? '<br/>⚠️ <em>Catatan: Untuk sinkronisasi 1 Audit Log terpusat antar 2 perangkat berbeda (HP &amp; Laptop), perlu dihubungkan ke server database online.</em>' : ''}
+        </div>
       </div>
 
       ${db.auditLogs.map((l) => `
@@ -3078,6 +3092,23 @@
       b.onclick = () => { ui.tab = b.dataset.t; ui.studentDetailId = null; render(); };
     });
   }
+
+  window.addEventListener('storage', (e) => {
+    if (e.key === CFG.storageKeyState && e.newValue) {
+      try {
+        const fresh = JSON.parse(e.newValue);
+        if (fresh && Array.isArray(fresh.auditLogs)) {
+          db = fresh;
+          render();
+        }
+      } catch (_) {}
+    } else if (e.key === CFG.storageKeySession) {
+      try {
+        session = e.newValue ? JSON.parse(e.newValue) : null;
+        render();
+      } catch (_) {}
+    }
+  });
 
   window.addEventListener('beforeinstallprompt', (e) => {
     e.preventDefault();
