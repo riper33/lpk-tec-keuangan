@@ -320,7 +320,8 @@
       }
     }
 
-    addAudit('excel.imported', 'LPK Tokyo Excel', `Import ${addedStudents} siswa & ${addedPayments} transaksi (${rupiah(totalPaid)}) dari Excel`);
+    db.excel_version = excel.version || '2026-12-15-v2';
+    addAudit('excel.imported', 'LPK Tokyo Excel', `Import ${addedStudents} siswa & ${addedPayments} transaksi (${rupiah(totalPaid)}) dari Excel + Absensi Des 2026`);
     saveState();
     return { students: addedStudents, payments: addedPayments, totalPaid };
   }
@@ -586,7 +587,7 @@
               ${!forExcel ? `<td class="rpt-logo-cell" style="width:62px;vertical-align:middle;padding-right:10px;"><img src="${logoUrl}" class="rpt-logo" width="54" height="54" style="border-radius:50%;object-fit:cover;border:1.5px solid #D4AF37;" alt="TEC"/></td>` : ''}
               <td class="rpt-brand-cell" style="vertical-align:middle;">
                 <div class="rpt-company" style="font-size:16px;font-weight:bold;color:#1E3A8A;">${esc(CFG.companyName)}</div>
-                <div class="rpt-tagline" style="font-size:9.5px;color:#475569;">日本語学校 · Sistem Internal Laporan Keuangan & Pembayaran Siswa</div>
+                <div class="rpt-tagline" style="font-size:8.5px;color:#475569;">${esc(CFG.address || '')}${CFG.phone ? ' · ' + esc(CFG.phone) : ''}</div>
               </td>
               <td class="rpt-title-cell" style="text-align:right;vertical-align:middle;">
                 <div class="rpt-title" style="font-size:12px;font-weight:bold;color:#0F172A;">${esc(doc.title)}</div>
@@ -974,6 +975,16 @@
         </div>
       ` : ''}
 
+      ${isSachou() && window.LPK_TEC_EXCEL_DATA && db.excel_version !== window.LPK_TEC_EXCEL_DATA.version ? `
+        <div class="card card-alert" id="card-sync-excel">
+          <div class="item-head">
+            <strong>📊 Data Excel & Kelas Absensi Des 2026 Tersedia</strong>
+            <span class="badge b-lunas">Muat Sekarang →</span>
+          </div>
+          <div class="item-meta">Klik untuk memuat <strong>286 siswa (Rp818.150.000)</strong>, <strong>9 Matching Job</strong>, dan pembagian kelas terbaru (Singgih, Rowi, Khaerul, Esti Sensei).</div>
+        </div>
+      ` : ''}
+
       <div class="card">
         <div class="item-head" style="margin-bottom:8px;">
           <strong class="item-title">Aksi Cepat Tim Keuangan</strong>
@@ -1000,6 +1011,15 @@
     container.querySelector('#qa-students').onclick = () => { ui.tab = 'students'; render(); };
     const pc = container.querySelector('#card-pending');
     if (pc) pc.onclick = () => { ui.tab = 'verify'; render(); };
+    const se = container.querySelector('#card-sync-excel');
+    if (se) {
+      se.onclick = () => {
+        if (!confirm('Muat seluruh data Excel LPK Tokyo (286 siswa + 9 Matching Job + kelas terbaru Des 2026)? Data lokal lama di browser ini akan digantikan oleh data Excel.')) return;
+        const r = loadTecExcelIntoDb(true);
+        toast(`Berhasil memuat ${r.students} siswa & ${r.payments} pembayaran (${rupiah(r.totalPaid)})!`, 'success');
+        render();
+      };
+    }
   }
 
   // ===================== INPUT TRANSFER MANUAL (TANPA AKUN SISWA) =====================
@@ -1192,79 +1212,141 @@
         <h3>⚡ Pelunasan Masal (Khusus Sachou)</h3>
         <button class="btn btn-sm btn-outline" data-close>Tutup</button>
       </div>
-      <div class="card" style="background:#ECFDF5;border-color:#A7F3D0;margin-bottom:10px;padding:9px 12px;">
-        <div style="font-size:12px;color:#065F46;">
-          Pilih banyak siswa / tagihan sekaligus untuk langsung ditandai <strong>LUNAS</strong> beserta <strong>keterangan masal</strong>. Semua tercatat otomatis di Audit Log.
+      <div id="bp-step-1">
+        <div class="card" style="background:#ECFDF5;border-color:#A7F3D0;margin-bottom:10px;padding:9px 12px;">
+          <div style="font-size:12px;color:#065F46;">
+            Pilih siswa / tagihan sekaligus untuk langsung ditandai <strong>LUNAS</strong> beserta <strong>periode</strong> dan <strong>keterangan masal</strong>. Anda akan diminta konfirmasi ulang (pop-up) sebelum dieksekusi.
+          </div>
         </div>
+
+        <div class="field" style="margin-bottom:8px;">
+          <label>Cari Siswa (Nama / NIS / Kelas)</label>
+          <input id="bp-search" type="search" placeholder="Ketik nama siswa atau kelas untuk seleksi cepat..."/>
+        </div>
+
+        <div class="form-grid" style="margin-bottom:8px;">
+          <div class="field" style="margin:0;">
+            <label>Filter Kelas</label>
+            <select id="bp-class"><option value="">Semua Kelas</option>${db.classes.map((c) => `<option value="${c.id}">${esc(c.name)} (${c.entry_year})</option>`).join('')}</select>
+          </div>
+          <div class="field" style="margin:0;">
+            <label>Filter Tahun Masuk</label>
+            <select id="bp-year"><option value="">Semua Tahun</option>${years.map((y) => `<option value="${y}">${y}</option>`).join('')}</select>
+          </div>
+        </div>
+        <div class="form-grid" style="margin-bottom:8px;">
+          <div class="field" style="margin:0;">
+            <label>Filter Tahap / Phase</label>
+            <select id="bp-stage"><option value="">Semua Tahap</option>${stages.map((s) => `<option value="${esc(s)}">${esc(s)}</option>`).join('')}</select>
+          </div>
+          <div class="field" style="margin:0;">
+            <label>Periode Pembayaran *</label>
+            <select id="bp-period">
+              <option value="Sesuai Tahap Tagihan">Sesuai Tahap Tagihan</option>
+              <option value="Daftar Awal">Daftar Awal</option>
+              <option value="Bulan ke-1">Bulan ke-1</option>
+              <option value="Bulan ke-2">Bulan ke-2</option>
+              <option value="Bulan ke-3">Bulan ke-3</option>
+              <option value="Bulan ke-4">Bulan ke-4</option>
+              <option value="Desember 2026">Desember 2026</option>
+              <option value="Pelunasan Job">Pelunasan Job</option>
+              <option value="Rekap Lama / Gabungan">Rekap Lama / Gabungan</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="btn-row" style="margin-bottom:6px;justify-content:space-between;">
+          <label style="font-size:12.5px;font-weight:700;cursor:pointer;">
+            <input type="checkbox" id="bp-check-all" style="width:auto;margin-right:6px;"/>Pilih Semua yang Ditampilkan
+          </label>
+          <span id="bp-selected-info" class="badge b-lunas">0 dipilih</span>
+        </div>
+
+        <div id="bp-list" class="import-preview" style="padding:4px;max-height:240px;"></div>
+
+        <div class="form-grid" style="margin-top:10px;">
+          <div class="field">
+            <label>Tanggal Pembayaran *</label>
+            <input id="bp-date" type="date" value="${new Date().toISOString().slice(0, 10)}" required/>
+          </div>
+          <div class="field">
+            <label>Bank / Metode *</label>
+            <select id="bp-bank">
+              <option value="Transfer Lama / Rekap">Transfer Lama / Rekap</option>
+              <option value="DANA">DANA</option>
+              <option value="SeaBank">SeaBank</option>
+              <option value="BCA">BCA</option>
+              <option value="BRI">BRI</option>
+              <option value="BNI">BNI</option>
+              <option value="Mandiri">Mandiri</option>
+              <option value="Tunai Kantor">Tunai Kantor</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label>Keterangan Masal (Wajib) *</label>
+          <input id="bp-note" required placeholder="cth: Rekap pembayaran lama Batch Kelas A 2026"/>
+        </div>
+
+        <button class="btn btn-primary btn-block" id="bp-next" disabled>Lanjutkan ke Konfirmasi →</button>
       </div>
 
-      <div class="form-grid" style="margin-bottom:8px;">
-        <div class="field" style="margin:0;">
-          <label>Filter Kelas</label>
-          <select id="bp-class"><option value="">Semua Kelas</option>${db.classes.map((c) => `<option value="${c.id}">${esc(c.name)} (${c.entry_year})</option>`).join('')}</select>
+      <div id="bp-step-2" style="display:none;">
+        <div class="card" style="background:#FEF2F2;border-color:#FECACA;margin-bottom:10px;padding:10px 12px;">
+          <div style="font-size:12.5px;color:#991B1B;font-weight:700;margin-bottom:4px;">⚠️ Konfirmasi Akhir Pelunasan Masal</div>
+          <div style="font-size:12px;color:#7F1D1D;">
+            Tindakan ini akan langsung menandai seluruh tagihan terpilih sebagai <strong>LUNAS</strong> dan tercatat permanen di Audit Log. Mohon periksa kembali daftar siswa, periode, dan total nominal.
+          </div>
         </div>
-        <div class="field" style="margin:0;">
-          <label>Filter Tahun Masuk</label>
-          <select id="bp-year"><option value="">Semua Tahun</option>${years.map((y) => `<option value="${y}">${y}</option>`).join('')}</select>
-        </div>
-      </div>
-      <div class="field">
-        <label>Filter Tahap / Phase</label>
-        <select id="bp-stage"><option value="">Semua Tahap</option>${stages.map((s) => `<option value="${esc(s)}">${esc(s)}</option>`).join('')}</select>
-      </div>
 
-      <div class="btn-row" style="margin-bottom:6px;justify-content:space-between;">
-        <label style="font-size:12.5px;font-weight:700;cursor:pointer;">
-          <input type="checkbox" id="bp-check-all" style="width:auto;margin-right:6px;"/>Pilih Semua yang Ditampilkan
+        <div class="proof-meta" id="bp-confirm-meta" style="margin-bottom:10px;"></div>
+
+        <div style="font-size:12px;font-weight:700;color:#334155;margin-bottom:4px;">Daftar Siswa &amp; Tagihan yang Akan Dilunasi:</div>
+        <div id="bp-confirm-list" class="import-preview" style="padding:4px;max-height:220px;margin-bottom:10px;"></div>
+
+        <label style="display:flex;align-items:flex-start;gap:8px;font-size:12.5px;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:8px;padding:10px;cursor:pointer;margin-bottom:12px;">
+          <input type="checkbox" id="bp-confirm-check" style="width:auto;margin-top:2px;"/>
+          <span>Saya <strong>Sachou</strong>, sudah memeriksa daftar siswa, periode, dan total nominal di atas dengan benar.</span>
         </label>
-        <span id="bp-selected-info" class="badge b-lunas">0 dipilih</span>
-      </div>
 
-      <div id="bp-list" class="import-preview" style="padding:4px;"></div>
-
-      <div class="form-grid" style="margin-top:10px;">
-        <div class="field">
-          <label>Tanggal Pembayaran *</label>
-          <input id="bp-date" type="date" value="${new Date().toISOString().slice(0, 10)}" required/>
-        </div>
-        <div class="field">
-          <label>Bank / Metode *</label>
-          <select id="bp-bank">
-            <option value="Transfer Lama / Rekap">Transfer Lama / Rekap</option>
-            <option value="DANA">DANA</option>
-            <option value="SeaBank">SeaBank</option>
-            <option value="BCA">BCA</option>
-            <option value="BRI">BRI</option>
-            <option value="BNI">BNI</option>
-            <option value="Mandiri">Mandiri</option>
-            <option value="Tunai Kantor">Tunai Kantor</option>
-          </select>
+        <div class="btn-row" style="gap:8px;">
+          <button class="btn btn-outline" id="bp-back" style="flex:1;">← Kembali Edit</button>
+          <button class="btn btn-success" id="bp-submit" style="flex:2;" disabled>✓ Ya, Eksekusi Lunas Masal</button>
         </div>
       </div>
-      <div class="field">
-        <label>Keterangan Masal (Wajib) *</label>
-        <input id="bp-note" required placeholder="cth: Rekap pembayaran lama Batch Kelas A 2026"/>
-      </div>
-
-      <button class="btn btn-success btn-block" id="bp-submit" disabled>✓ Tandai Langsung Lunas</button>
     `, (el) => {
       el.querySelector('[data-close]').onclick = closeModal;
+      const step1 = el.querySelector('#bp-step-1');
+      const step2 = el.querySelector('#bp-step-2');
+      const searchEl = el.querySelector('#bp-search');
       const clsSel = el.querySelector('#bp-class');
       const yrSel = el.querySelector('#bp-year');
       const stgSel = el.querySelector('#bp-stage');
+      const periodSel = el.querySelector('#bp-period');
       const listEl = el.querySelector('#bp-list');
       const checkAll = el.querySelector('#bp-check-all');
       const infoEl = el.querySelector('#bp-selected-info');
+      const nextBtn = el.querySelector('#bp-next');
+      const backBtn = el.querySelector('#bp-back');
+      const confirmCheck = el.querySelector('#bp-confirm-check');
       const submitBtn = el.querySelector('#bp-submit');
       const selectedIds = new Set();
 
-      const getFiltered = () => unpaidAll.filter((inv) => {
-        const st = getStudent(inv.student_id);
-        if (clsSel.value && st?.class_id !== Number(clsSel.value)) return false;
-        if (yrSel.value && st?.entry_year !== Number(yrSel.value)) return false;
-        if (stgSel.value && inv.stage_label !== stgSel.value) return false;
-        return true;
-      });
+      const getFiltered = () => {
+        const q = (searchEl.value || '').trim().toLowerCase();
+        return unpaidAll.filter((inv) => {
+          const st = getStudent(inv.student_id);
+          const cls = getClass(st?.class_id);
+          if (clsSel.value && st?.class_id !== Number(clsSel.value)) return false;
+          if (yrSel.value && st?.entry_year !== Number(yrSel.value)) return false;
+          if (stgSel.value && inv.stage_label !== stgSel.value) return false;
+          if (q) {
+            const hay = `${st?.full_name || ''} ${st?.nis || ''} ${cls?.name || ''} ${inv.stage_label || ''}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+      };
 
       const updateInfo = () => {
         let total = 0;
@@ -1273,7 +1355,7 @@
           if (inv) total += remaining(inv);
         });
         infoEl.textContent = `${selectedIds.size} tagihan · ${rupiah(total)}`;
-        submitBtn.disabled = selectedIds.size === 0;
+        nextBtn.disabled = selectedIds.size === 0;
       };
 
       const drawList = () => {
@@ -1305,6 +1387,7 @@
         updateInfo();
       };
 
+      searchEl.oninput = drawList;
       clsSel.onchange = drawList;
       yrSel.onchange = drawList;
       stgSel.onchange = drawList;
@@ -1316,14 +1399,72 @@
       };
       drawList();
 
-      submitBtn.onclick = () => {
+      nextBtn.onclick = () => {
         const note = el.querySelector('#bp-note').value.trim();
         if (note.length < 3) {
           toast('Isi keterangan masal terlebih dahulu (minimal 3 karakter).', 'error');
+          el.querySelector('#bp-note').focus();
           return;
         }
         const trDate = el.querySelector('#bp-date').value;
         const bank = el.querySelector('#bp-bank').value;
+        const period = periodSel.value;
+        const chosen = [];
+        let sum = 0;
+        selectedIds.forEach((invId) => {
+          const inv = db.invoices.find((i) => i.id === invId);
+          if (!inv || inv.status === 'lunas' || inv.status === 'batal') return;
+          const amt = remaining(inv);
+          if (amt <= 0) return;
+          chosen.push({ inv, st: getStudent(inv.student_id), cls: getClass(getStudent(inv.student_id)?.class_id), amt });
+          sum += amt;
+        });
+        if (!chosen.length) {
+          toast('Tidak ada tagihan valid yang dipilih.', 'error');
+          return;
+        }
+
+        el.querySelector('#bp-confirm-meta').innerHTML = `
+          <div class="kv-row"><span>Jumlah Tagihan</span><strong>${chosen.length} tagihan</strong></div>
+          <div class="kv-row"><span>Total Nominal</span><strong class="text-primary">${rupiah(sum)}</strong></div>
+          <div class="kv-row"><span>Periode Pembayaran</span><strong>${esc(period)}</strong></div>
+          <div class="kv-row"><span>Tanggal Bayar</span><strong>${esc(trDate)}</strong></div>
+          <div class="kv-row"><span>Bank / Metode</span><strong>${esc(bank)}</strong></div>
+          <div class="kv-row"><span>Keterangan Masal</span><strong>${esc(note)}</strong></div>
+        `;
+        el.querySelector('#bp-confirm-list').innerHTML = `<table class="data"><thead><tr><th>#</th><th>Siswa &amp; Kelas</th><th>Tahap</th><th class="text-right">Nominal</th></tr></thead><tbody>${
+          chosen.map((r, i) => `<tr>
+            <td style="width:28px;">${i + 1}</td>
+            <td><strong>${esc(r.st?.full_name || '-')}</strong><br/><small class="text-muted">${esc(r.cls?.name || '-')} (${r.st?.entry_year || '-'})</small></td>
+            <td><small>${esc(r.inv.stage_label)}</small></td>
+            <td class="text-right"><strong>${rupiah(r.amt)}</strong></td>
+          </tr>`).join('')
+        }</tbody></table>`;
+
+        confirmCheck.checked = false;
+        submitBtn.disabled = true;
+        step1.style.display = 'none';
+        step2.style.display = 'block';
+      };
+
+      backBtn.onclick = () => {
+        step2.style.display = 'none';
+        step1.style.display = 'block';
+      };
+
+      confirmCheck.onchange = () => {
+        submitBtn.disabled = !confirmCheck.checked;
+      };
+
+      submitBtn.onclick = () => {
+        if (!confirmCheck.checked) {
+          toast('Centang konfirmasi Sachou terlebih dahulu.', 'error');
+          return;
+        }
+        const note = el.querySelector('#bp-note').value.trim();
+        const trDate = el.querySelector('#bp-date').value;
+        const bank = el.querySelector('#bp-bank').value;
+        const period = periodSel.value;
         let count = 0;
         let sum = 0;
 
@@ -1334,6 +1475,7 @@
           if (amt <= 0) return;
           const pid = nextId(db.payments);
           const ref = `BATCH-${trDate.replace(/-/g, '')}-${String(pid).padStart(4, '0')}`;
+          const finalNote = period === 'Sesuai Tahap Tagihan' ? note : `[Periode: ${period}] ${note}`;
           db.payments.push({
             id: pid,
             payment_number: `PAY-2026-${String(pid).padStart(6, '0')}`,
@@ -1351,7 +1493,8 @@
             sender_bank_or_wallet: bank,
             sender_account_name: getStudent(inv.student_id)?.full_name || 'Siswa',
             reference_number: ref,
-            notes: note,
+            period,
+            notes: finalNote,
             proof_label: 'pelunasan-masal-sachou',
             proof_data_url: null,
             receipt_number: `KWT/LPK/2026/12/${String(pid).padStart(5, '0')}`,
@@ -1364,7 +1507,7 @@
           sum += amt;
         });
 
-        addAudit('payments.batch_paid_by_sachou', `batch (${count} tagihan)`, `${note} — Total ${rupiah(sum)} via ${bank}`);
+        addAudit('payments.batch_paid_by_sachou', `batch (${count} tagihan)`, `[Periode: ${period}] ${note} — Total ${rupiah(sum)} via ${bank}`);
         saveState();
         closeModal();
         toast(`${count} tagihan (${rupiah(sum)}) berhasil langsung ditandai LUNAS!`, 'success');
@@ -1855,6 +1998,62 @@
     });
   }
 
+  function showEditStudentModal(st) {
+    openModal(`
+      <div class="modal-header">
+        <h3>Edit Data Siswa</h3>
+        <button class="btn btn-sm btn-outline" data-close>Tutup</button>
+      </div>
+      <form id="edit-st-form">
+        <div class="form-grid">
+          <div class="field"><label>NIS *</label><input id="es-nis" required value="${esc(st.nis)}"/></div>
+          <div class="field"><label>Tahun Masuk *</label><input id="es-year" type="number" min="2020" max="2100" required value="${esc(st.entry_year)}"/></div>
+        </div>
+        <div class="field"><label>Nama Lengkap *</label><input id="es-name" required value="${esc(st.full_name)}"/></div>
+        <div class="form-grid">
+          <div class="field">
+            <label>Kelas (bisa pindah bila salah input) *</label>
+            <select id="es-class">${db.classes.map((c) => `<option value="${c.id}" ${c.id === st.class_id ? 'selected' : ''}>${esc(c.name)} (${c.entry_year})</option>`).join('')}</select>
+          </div>
+          <div class="field">
+            <label>Status Siswa</label>
+            <select id="es-status">
+              <option value="aktif" ${st.status === 'aktif' ? 'selected' : ''}>Aktif Belajar</option>
+              <option value="dapat_job" ${st.status === 'dapat_job' ? 'selected' : ''}>Sudah Dapat Job</option>
+              <option value="lulus" ${st.status === 'lulus' ? 'selected' : ''}>Lulus</option>
+              <option value="nonaktif" ${st.status === 'nonaktif' ? 'selected' : ''}>Nonaktif / Keluar</option>
+            </select>
+          </div>
+        </div>
+        <div class="field"><label>No. HP / WhatsApp</label><input id="es-phone" value="${esc(st.phone || '')}" placeholder="0812..."/></div>
+        <div class="field"><label>Alasan Perubahan (untuk Audit Log)</label><input id="es-reason" required minlength="3" placeholder="cth: Salah input kelas saat import"/></div>
+        <button class="btn btn-primary btn-block" type="submit">Simpan Perubahan Data Siswa</button>
+      </form>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      el.querySelector('#edit-st-form').onsubmit = (e) => {
+        e.preventDefault();
+        const oldClass = getClass(st.class_id)?.name || '-';
+        const newClassId = Number(el.querySelector('#es-class').value);
+        const newClass = getClass(newClassId)?.name || '-';
+        const reason = el.querySelector('#es-reason').value.trim();
+
+        st.nis = el.querySelector('#es-nis').value.trim();
+        st.full_name = el.querySelector('#es-name').value.trim();
+        st.class_id = newClassId;
+        st.entry_year = Number(el.querySelector('#es-year').value);
+        st.status = el.querySelector('#es-status').value;
+        st.phone = el.querySelector('#es-phone').value.trim();
+
+        addAudit('student.updated', st.nis, `${st.full_name} (Kelas: ${oldClass} → ${newClass}) — ${reason}`);
+        saveState();
+        closeModal();
+        toast('Data siswa berhasil diperbarui & tercatat di Audit Log!', 'success');
+        render();
+      };
+    });
+  }
+
   function renderStudentDetail(container, stId) {
     const st = getStudent(stId);
     if (!st) { ui.studentDetailId = null; render(); return; }
@@ -1869,6 +2068,7 @@
     container.innerHTML = `
       <div class="btn-row" style="margin-bottom:10px;">
         <button class="btn btn-sm btn-outline" id="btn-back-list">← Kembali</button>
+        <button class="btn btn-sm btn-outline-primary" id="btn-edit-student">✏️ Edit Data Siswa</button>
         ${directWa ? `<a class="btn btn-sm btn-success" href="${esc(directWa)}" target="_blank" rel="noopener">WhatsApp Siswa</a>` : ''}
       </div>
 
@@ -1896,6 +2096,7 @@
     `;
 
     container.querySelector('#btn-back-list').onclick = () => { ui.studentDetailId = null; render(); };
+    container.querySelector('#btn-edit-student').onclick = () => showEditStudentModal(st);
     container.querySelectorAll('[data-dtab]').forEach((b) => {
       b.onclick = () => { ui.studentDetailTab = b.dataset.dtab; renderStudentDetail(container, stId); };
     });

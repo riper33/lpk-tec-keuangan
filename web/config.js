@@ -2,6 +2,8 @@ window.LPK_CONFIG = {
   appName: 'LPK Tokyo Education Centre',
   shortName: 'TEC Keuangan',
   companyName: 'LPK TOKYO EDUCATION CENTRE',
+  address: 'Cirebon Gateway Seberang RS Mitra, Jl. Raya Plumbon - Palimanan No.km 11, Karangmulya, Kec. Plumbon, Kabupaten Cirebon, Jawa Barat 45155',
+  phone: '085199232229',
   logoPath: './icons/logo-tec.jpg',
   environment: 'production',
   authSalt: 'TEC-LPK-2026-AUTH:',
