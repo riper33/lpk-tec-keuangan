@@ -47,6 +47,93 @@
     return `https://wa.me/${d}?text=${encodeURIComponent(msg)}`;
   };
 
+  function buildWaBillingMessage(st, inv = null) {
+    const cls = getClass(st?.class_id);
+    const activeUnpaid = db.invoices.filter((i) => i.student_id === st.id && i.status !== 'batal' && i.status !== 'lunas' && remaining(i) > 0);
+    if (inv && remaining(inv) > 0) {
+      return `Assalamu'alaikum / Halo *${st.full_name}* (${cls?.name || '-'}),\n\nPengingat pembayaran dari *${CFG.companyName}*:\n• Tagihan: ${inv.stage_label}\n• Target: ${rupiah(inv.target_amount)}\n• Sudah masuk: ${rupiah(inv.paid_amount)}\n• *Sisa kekurangan: ${rupiah(remaining(inv))}*\n• Jatuh tempo: ${fmtDate(inv.due_date)}\n\nApabila sudah melakukan transfer, mohon kirimkan bukti transfer ke WhatsApp ini untuk verifikasi admin. Terima kasih.\n\n_${CFG.companyName}${CFG.phone ? ' · ' + CFG.phone : ''}_`;
+    }
+    const totalTarget = activeUnpaid.reduce((a, i) => a + i.target_amount, 0);
+    const totalPaid = activeUnpaid.reduce((a, i) => a + i.paid_amount, 0);
+    const totalRem = activeUnpaid.reduce((a, i) => a + remaining(i), 0);
+    const lines = activeUnpaid.map((i) => `• ${i.stage_label}: sisa *${rupiah(remaining(i))}* (tempo ${fmtDate(i.due_date)})`).join('\n');
+    return `Assalamu'alaikum / Halo *${st.full_name}* (${cls?.name || '-'}),\n\nBerikut rincian tagihan yang *belum lunas* di *${CFG.companyName}*:\n${lines || '• Tagihan aktif'}\n\n• Total target: ${rupiah(totalTarget)}\n• Sudah dibayar: ${rupiah(totalPaid)}\n• *Total sisa tagihan: ${rupiah(totalRem)}*\n\nMohon konfirmasi atau kirim bukti transfer ke WhatsApp ini jika sudah melakukan pembayaran. Terima kasih.\n\n_${CFG.companyName}${CFG.phone ? ' · ' + CFG.phone : ''}_`;
+  }
+
+  function showWaBillingModal(st, inv = null) {
+    if (!st) return;
+    const rem = inv ? remaining(inv) : db.invoices.filter((i) => i.student_id === st.id && i.status !== 'batal').reduce((a, i) => a + remaining(i), 0);
+    const defaultMsg = buildWaBillingMessage(st, inv);
+
+    openModal(`
+      <div class="modal-header">
+        <h3>📲 Penagihan via WhatsApp</h3>
+        <button class="btn btn-sm btn-outline" data-close>Tutup</button>
+      </div>
+      <div class="proof-meta" style="margin-bottom:10px;">
+        <div class="kv-row"><span>Siswa</span><strong>${esc(st.full_name)} (${esc(st.nis)})</strong></div>
+        <div class="kv-row"><span>Kelas</span><strong>${esc(getClass(st.class_id)?.name || '-')} (${st.entry_year})</strong></div>
+        <div class="kv-row"><span>Tagihan</span><strong>${esc(inv ? inv.stage_label : 'Semua Tagihan Belum Lunas')}</strong></div>
+        <div class="kv-row"><span>Sisa Kekurangan</span><strong class="text-danger">${rupiah(rem)}</strong></div>
+      </div>
+
+      <div class="field">
+        <label>No. WhatsApp Siswa *</label>
+        <input id="wab-phone" type="tel" value="${esc(st.phone || '')}" placeholder="cth: 081234567890"/>
+        <small class="text-muted">Jika nomor baru diisi, otomatis disimpan ke data siswa saat kirim WA.</small>
+      </div>
+      <div class="field">
+        <label>Pesan Tagihan (bisa diedit sebelum dikirim)</label>
+        <textarea id="wab-msg" rows="9" style="font-size:12.5px;line-height:1.45;">${esc(defaultMsg)}</textarea>
+      </div>
+
+      <div class="btn-row" style="gap:8px;flex-wrap:wrap;">
+        <button class="btn btn-outline" id="wab-copy" style="flex:1;">📋 Salin Pesan</button>
+        <button class="btn btn-success" id="wab-send" style="flex:2;">📲 Kirim Tagihan via WA</button>
+      </div>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      const phoneEl = el.querySelector('#wab-phone');
+      const msgEl = el.querySelector('#wab-msg');
+
+      el.querySelector('#wab-copy').onclick = () => {
+        const text = msgEl.value;
+        if (navigator.clipboard?.writeText) {
+          navigator.clipboard.writeText(text).then(() => toast('Pesan tagihan berhasil disalin!', 'success')).catch(() => toast('Gagal menyalin pesan.', 'error'));
+        } else {
+          msgEl.select();
+          document.execCommand('copy');
+          toast('Pesan tagihan berhasil disalin!', 'success');
+        }
+      };
+
+      el.querySelector('#wab-send').onclick = () => {
+        const phone = phoneEl.value.trim();
+        const msg = msgEl.value.trim();
+        if (!phone) {
+          toast('Masukkan nomor WhatsApp siswa terlebih dahulu.', 'error');
+          phoneEl.focus();
+          return;
+        }
+        const url = waUrl(phone, msg);
+        if (!url) {
+          toast('Format nomor WhatsApp tidak valid.', 'error');
+          return;
+        }
+        if (phone !== (st.phone || '')) {
+          st.phone = phone;
+          addAudit('student.phone_updated', st.nis, `Simpan no. WA ${phone} saat penagihan`);
+        }
+        addAudit('billing.wa_reminder', st.nis, `Penagihan WA untuk ${inv ? inv.stage_label : 'total sisa'} (${rupiah(rem)}) ke ${phone}`);
+        saveState();
+        window.open(url, '_blank', 'noopener');
+        toast(`WhatsApp tagihan dibuka untuk ${st.full_name}`, 'success');
+        closeModal();
+        render();
+      };
+    });
+  }
+
   const uuid = () => (crypto && crypto.randomUUID)
     ? crypto.randomUUID()
     : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
@@ -1786,14 +1873,23 @@
               </div>
               ${st.status === 'dapat_job' ? `<span class="badge b-job">Dapat Job</span>` : `<span class="badge b-belum_bayar">Belajar</span>`}
             </div>
-            <div class="item-meta" style="margin-top:6px;">
-              Masuk: <strong class="text-success">${rupiah(paid)}</strong> · Sisa: <strong class="${rem > 0 ? 'text-danger' : 'text-success'}">${rupiah(rem)}</strong>
-              ${st.placement ? ` · ${esc(st.placement.company_name)} (${esc(statusLabel(st.placement.coe_status))})` : ''}
+            <div class="item-meta" style="margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span>
+                Masuk: <strong class="text-success">${rupiah(paid)}</strong> · Sisa: <strong class="${rem > 0 ? 'text-danger' : 'text-success'}">${rupiah(rem)}</strong>
+                ${st.placement ? ` · ${esc(st.placement.company_name)} (${esc(statusLabel(st.placement.coe_status))})` : ''}
+              </span>
+              ${rem > 0 ? `<button class="btn btn-sm btn-success" data-wa-student="${st.id}" style="padding:4px 10px;font-size:11.5px;">📲 Tagih WA</button>` : `<span class="badge b-lunas">Lunas</span>`}
             </div>
           </div>
         `;
       }).join('') || '<div class="card empty">Tidak ada siswa sesuai filter.</div>';
 
+      listWrap.querySelectorAll('[data-wa-student]').forEach((b) => {
+        b.onclick = (e) => {
+          e.stopPropagation();
+          showWaBillingModal(getStudent(Number(b.dataset.waStudent)), null);
+        };
+      });
       listWrap.querySelectorAll('[data-open-student]').forEach((el) => {
         el.onclick = () => { ui.studentDetailId = Number(el.dataset.openStudent); ui.studentDetailTab = 'invoices'; render(); };
       });
@@ -2077,11 +2173,14 @@
     const jobPhasePaid = activeInvs.filter((i) => i.payment_type === 'job' && i.paid_amount > 0).reduce((m, i) => Math.max(m, i.stage_number), 0);
     const directWa = waUrl(st.phone, `Halo ${st.full_name}, ini pesan dari Tim Keuangan LPK.`);
 
+    const totalRem = Math.max(0, totalTarget - totalPaid);
+
     container.innerHTML = `
-      <div class="btn-row" style="margin-bottom:10px;">
+      <div class="btn-row" style="margin-bottom:10px;flex-wrap:wrap;">
         <button class="btn btn-sm btn-outline" id="btn-back-list">← Kembali</button>
         <button class="btn btn-sm btn-outline-primary" id="btn-edit-student">✏️ Edit Data Siswa</button>
-        ${directWa ? `<a class="btn btn-sm btn-success" href="${esc(directWa)}" target="_blank" rel="noopener">WhatsApp Siswa</a>` : ''}
+        ${totalRem > 0 ? `<button class="btn btn-sm btn-success" id="btn-wa-bill-student">📲 Tagih via WA</button>` : ''}
+        ${totalRem === 0 && directWa ? `<a class="btn btn-sm btn-success" href="${esc(directWa)}" target="_blank" rel="noopener">WhatsApp Siswa</a>` : ''}
       </div>
 
       <div class="card">
@@ -2109,6 +2208,8 @@
 
     container.querySelector('#btn-back-list').onclick = () => { ui.studentDetailId = null; render(); };
     container.querySelector('#btn-edit-student').onclick = () => showEditStudentModal(st);
+    const waBillBtn = container.querySelector('#btn-wa-bill-student');
+    if (waBillBtn) waBillBtn.onclick = () => showWaBillingModal(st, null);
     container.querySelectorAll('[data-dtab]').forEach((b) => {
       b.onclick = () => { ui.studentDetailTab = b.dataset.dtab; renderStudentDetail(container, stId); };
     });
@@ -2147,7 +2248,7 @@
               <div class="btn-row" style="margin-top:10px;">
                 ${inv.status !== 'lunas' ? `<button class="btn btn-sm btn-primary" data-man-inv="${inv.id}">+ Input Transfer Manual</button>` : ''}
                 ${inv.status !== 'lunas' ? `<button class="btn btn-sm btn-outline-primary" data-gw-inv="${inv.id}">QRIS / VA Midtrans</button>` : ''}
-                ${remindWa && inv.status !== 'lunas' ? `<a class="btn btn-sm btn-success" href="${esc(remindWa)}" target="_blank" rel="noopener">WA Tagih</a>` : ''}
+                ${inv.status !== 'lunas' ? `<button class="btn btn-sm btn-success" data-wa-inv="${inv.id}">📲 WA Tagih</button>` : ''}
                 ${isSachou() ? `
                   <button class="btn btn-sm btn-outline" data-edit-inv="${inv.id}">Atur Nominal</button>
                   <button class="btn btn-sm btn-outline-danger" data-cancel-inv="${inv.id}">Batalkan</button>
@@ -2163,6 +2264,7 @@
       body.querySelectorAll('[data-sd-void]').forEach((b) => { b.onclick = () => voidPaidPaymentModal(db.payments.find((p) => p.id === Number(b.dataset.sdVoid))); });
       body.querySelectorAll('[data-man-inv]').forEach((b) => { b.onclick = () => showManualInputModal(Number(b.dataset.manInv)); });
       body.querySelectorAll('[data-gw-inv]').forEach((b) => { b.onclick = () => showGatewayModal(db.invoices.find((i) => i.id === Number(b.dataset.gwInv))); });
+      body.querySelectorAll('[data-wa-inv]').forEach((b) => { b.onclick = () => showWaBillingModal(st, db.invoices.find((i) => i.id === Number(b.dataset.waInv))); });
       body.querySelectorAll('[data-edit-inv]').forEach((b) => { b.onclick = () => showEditInvoiceModal(db.invoices.find((i) => i.id === Number(b.dataset.editInv))); });
       body.querySelectorAll('[data-cancel-inv]').forEach((b) => { b.onclick = () => showCancelInvoiceModal(db.invoices.find((i) => i.id === Number(b.dataset.cancelInv))); });
     } else if (ui.studentDetailTab === 'placement') {
@@ -2548,10 +2650,19 @@
               ${badge(r.status)}
             </div>
             <div class="item-meta">Target ${rupiah(r.target_amount)} · Masuk ${rupiah(r.paid_amount)} · <strong class="text-danger">Minus ${rupiah(r.shortfall_amount)}</strong></div>
-            ${r.wa ? `<div class="btn-row" style="margin-top:8px;"><a class="btn btn-sm btn-success" href="${esc(r.wa)}" target="_blank" rel="noopener">📱 Hubungi via WhatsApp</a></div>` : ''}
+            <div class="btn-row" style="margin-top:8px;">
+              <button class="btn btn-sm btn-success" data-rep-wa-inv="${r.invoice_id}" data-rep-wa-st="${r.student_id}">📲 Tagih via WA</button>
+            </div>
           </div>
         `).join('') || '<div class="card empty">Tidak ada minus di bulan ini!</div>'}
       `;
+      body.querySelectorAll('[data-rep-wa-inv]').forEach((b) => {
+        b.onclick = () => {
+          const st = getStudent(Number(b.dataset.repWaSt));
+          const inv = db.invoices.find((i) => i.id === Number(b.dataset.repWaInv));
+          showWaBillingModal(st, inv || null);
+        };
+      });
     } else if (ui.reportTab === 'transactions') {
       const list = calcTransactions(f);
       const totGross = list.reduce((a, p) => a + p.gross_amount, 0);
