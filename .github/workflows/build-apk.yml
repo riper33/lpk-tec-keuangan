@@ -1,11 +1,7 @@
 name: Build Android APK (Flutter)
 
+# Jalankan manual saja (aktif kembali setelah billing GitHub Actions beres)
 on:
-  push:
-    branches: [ main ]
-    paths:
-      - 'mobile/**'
-      - '.github/workflows/build-apk.yml'
   workflow_dispatch:
     inputs:
       api_base_url:

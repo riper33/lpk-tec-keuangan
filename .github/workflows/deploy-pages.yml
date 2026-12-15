@@ -1,11 +1,7 @@
 name: Deploy Web PWA to GitHub Pages
 
+# Jalankan manual saja (Vercel sudah auto-deploy langsung dari branch main)
 on:
-  push:
-    branches: [ main ]
-    paths:
-      - 'web/**'
-      - '.github/workflows/deploy-pages.yml'
   workflow_dispatch:
 
 permissions:
