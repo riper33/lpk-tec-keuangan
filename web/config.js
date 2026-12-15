@@ -11,9 +11,9 @@ window.LPK_CONFIG = {
   paymentGateway: 'DOKU',
   dokuEnvironment: 'sandbox',
   dokuStatus: 'menunggu_konfigurasi',
-  // Database Online (Supabase) — isi langsung di sini atau melalui menu Akun -> Database Online (khusus Sachou)
-  supabaseUrl: '',
-  supabaseAnonKey: '',
+  // Database Online (Supabase) — sudah terhubung otomatis untuk semua perangkat (Admin & Sachou)
+  supabaseUrl: 'https://bxdrmqkcpotsmndqlluh.supabase.co',
+  supabaseAnonKey: 'sb_publishable_v83zrpDbUoE5_vJFZSeHXw_EBWkPiOd',
   supabaseStateId: 'lpk-tec-main',
   defaultApiBaseUrl: '',
   storageKeyState: 'lpk_tec_prod_state_v1',

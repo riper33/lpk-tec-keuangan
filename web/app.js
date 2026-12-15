@@ -454,12 +454,17 @@
 
   function cloudHeaders(extra = {}) {
     const { anonKey } = getCloudCfg();
-    return {
+    const headers = {
       apikey: anonKey,
-      Authorization: `Bearer ${anonKey}`,
       'Content-Type': 'application/json',
       ...extra,
     };
+    // Publishable key baru (sb_publishable_...) cukup dikirim via header apikey.
+    // Legacy anon key berbentuk JWT (eyJ...) juga dikirim di Authorization Bearer.
+    if (anonKey && !anonKey.startsWith('sb_publishable_')) {
+      headers.Authorization = `Bearer ${anonKey}`;
+    }
+    return headers;
   }
 
   async function cloudPullState(silent = true) {
