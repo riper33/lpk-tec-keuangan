@@ -491,6 +491,7 @@
           await cloudPullAuditLogs();
           // Jika tabel relasional tersedia di Supabase, sinkronkan editan langsung dari Table Editor
           await cloudPullRelationalTables();
+          applyArchiveBatchV1(false);
           cloud.status = 'synced';
           cloud.lastSyncAt = new Date().toISOString();
           cloud.lastError = null;
@@ -889,10 +890,48 @@
 
   const nextId = (arr) => arr.reduce((m, x) => Math.max(m, x.id || 0), 0) + 1;
 
+  const ARCHIVE_BATCH_V1_NAMES = new Set([
+    'ALFI LUTFIA', 'ISMAWATI', 'JIHAN ALVIONITA', 'KHOIRUL ANAM', 'DELLA EKA LESTARI',
+    'FITRIYANI', 'SITI KHODIJAH', 'SUSANTI', 'ANGGA ALHAYU', 'DEDE NUR FARIDA',
+    'MUHAMMAD NICKY RAMADAN', 'MUHAMMAD NICKYRAMADAN', 'ASTIJA', 'RISKI HERDIANTO',
+    'NUR HADISADIKI', 'LAHUDIN', 'SERLI FIYONITA', 'SHINDA BUNGA LAURA', 'AKMAD LUTFI NAJIB',
+    'DIMAS', 'YUSUF BACHTIYAR', 'ARIFAH VINDYA', 'UNANG SINGGIH', 'TATANG BALAWAN',
+    'VINA', 'ABDUL MAKHAROM', 'LINTANG AULIA NURFADILLAH', 'RANTI', 'AHMAD REZA ALWI', 'ZAKI',
+  ]);
+
+  function applyArchiveBatchV1(saveNow = false) {
+    if (db.archive_batch_v1_done) return 0;
+    const normName = (s) => String(s || '').trim().replace(/\s+/g, ' ').toUpperCase();
+    const toArchive = db.students.filter((s) => ARCHIVE_BATCH_V1_NAMES.has(normName(s.full_name)));
+    if (!toArchive.length) {
+      db.archive_batch_v1_done = true;
+      return 0;
+    }
+    const idSet = new Set(toArchive.map((s) => s.id));
+    const archivedAt = new Date().toISOString();
+    db.archivedStudents = Array.isArray(db.archivedStudents) ? db.archivedStudents : [];
+    db.archivedInvoices = Array.isArray(db.archivedInvoices) ? db.archivedInvoices : [];
+    db.archivedPayments = Array.isArray(db.archivedPayments) ? db.archivedPayments : [];
+
+    db.archivedStudents.push(...toArchive.map((s) => ({ ...s, archived_at: archivedAt, archived_reason: 'Batch arsip siswa sudah tidak ada (Des 2026)' })));
+    db.archivedInvoices.push(...db.invoices.filter((i) => idSet.has(i.student_id)).map((i) => ({ ...i, archived_at: archivedAt })));
+    db.archivedPayments.push(...db.payments.filter((p) => idSet.has(p.student_id)).map((p) => ({ ...p, archived_at: archivedAt })));
+
+    db.students = db.students.filter((s) => !idSet.has(s.id));
+    db.invoices = db.invoices.filter((i) => !idSet.has(i.student_id));
+    db.payments = db.payments.filter((p) => !idSet.has(p.student_id));
+    db.archive_batch_v1_done = true;
+
+    addAudit('students.batch_archived', `${toArchive.length} siswa`, `Arsipkan ${toArchive.length} siswa tidak aktif beserta riwayat pembayaran (disimpan ke arsip Supabase)`);
+    if (saveNow) saveState();
+    return toArchive.length;
+  }
+
   // Otomatis muat rekap Excel sekali bila database masih kosong (setelah helper siap)
   if (db.students.length === 0 && window.LPK_TEC_EXCEL_DATA) {
     loadTecExcelIntoDb(true);
   }
+  applyArchiveBatchV1(true);
   ensureAuditChain();
   const getStudent = (id) => db.students.find((s) => s.id === Number(id));
   const getClass = (id) => db.classes.find((c) => c.id === Number(id));
