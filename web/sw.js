@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lpk-tec-pwa-v16-prod';
+const CACHE_NAME = 'lpk-tec-pwa-v17-prod';
 const ASSETS = [
   './',
   './index.html',

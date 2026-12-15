@@ -12,6 +12,20 @@
   const rupiah = (n) => 'Rp' + Math.round(Number(n || 0)).toLocaleString('id-ID');
   const signedRupiah = (n) => n < 0 ? '-' + rupiah(Math.abs(n)) : (n > 0 ? '+' + rupiah(n) : rupiah(0));
 
+  const MONTH_NAMES = ['', 'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
+  const MONTH_SHORT = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+  const entryPeriodLabel = (st) => `${st?.entry_month ? MONTH_SHORT[Number(st.entry_month)] + ' ' : ''}${st?.entry_year || '-'}`;
+
+  function isPwaInstalled() {
+    try {
+      return (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
+        || window.navigator?.standalone === true
+        || localStorage.getItem('lpk_tec_pwa_installed') === '1';
+    } catch (_) {
+      return false;
+    }
+  }
+
   const fmtDate = (raw) => {
     if (!raw) return '-';
     const d = new Date(raw.length === 10 ? raw + 'T00:00:00' : raw);
@@ -440,7 +454,7 @@
   const ui = {
     tab: 'home',
     month: '2026-12',
-    studentFilter: { search: '', class_id: '', entry_year: '', show_archived: false },
+    studentFilter: { search: '', class_id: '', entry_year: '', entry_month: '', show_archived: false },
     studentDetailId: null,
     studentDetailTab: 'invoices',
     reportTab: 'monthly-variance',
@@ -1300,7 +1314,8 @@
         const amt = Number(amtInput.value || 0);
         const ref = el.querySelector('#mi-ref').value.trim();
         const note = el.querySelector('#mi-note').value.trim();
-        const directPaid = submitMode === 'direct_paid' && isSachou();
+        const clickedMode = e.submitter?.dataset?.mode || submitMode || 'pending';
+        const directPaid = clickedMode === 'direct_paid' && isSachou();
 
         if (!inv || amt <= 0 || amt > remaining(inv)) {
           toast(`Nominal harus antara Rp1.000 dan sisa tagihan ${rupiah(inv ? remaining(inv) : 0)}.`, 'error');
@@ -1923,9 +1938,12 @@
           </div>
         </div>
         <div class="field"><input id="st-search" type="search" placeholder="Cari nama, NIS, atau no. HP..." value="${esc(f.search)}"/></div>
-        <div class="form-grid">
+        <div class="form-grid" style="grid-template-columns:repeat(3,minmax(0,1fr));">
           <div class="field" style="margin:0;">
             <select id="st-class"><option value="">Semua Kelas</option>${db.classes.map((c) => `<option value="${c.id}" ${Number(f.class_id) === c.id ? 'selected' : ''}>${esc(c.name)} (${c.entry_year})</option>`).join('')}</select>
+          </div>
+          <div class="field" style="margin:0;">
+            <select id="st-month"><option value="">Semua Bulan</option>${MONTH_NAMES.slice(1).map((m, i) => `<option value="${i + 1}" ${Number(f.entry_month) === i + 1 ? 'selected' : ''}>${m}</option>`).join('')}</select>
           </div>
           <div class="field" style="margin:0;">
             <select id="st-year"><option value="">Semua Tahun</option>${years.map((y) => `<option value="${y}" ${Number(f.entry_year) === y ? 'selected' : ''}>${y}</option>`).join('')}</select>
@@ -1948,8 +1966,9 @@
       const list = db.students.filter((st) => {
         if (!f.show_archived && st.deleted_at) return false;
         if (f.class_id && st.class_id !== Number(f.class_id)) return false;
+        if (f.entry_month && Number(st.entry_month || 0) !== Number(f.entry_month)) return false;
         if (f.entry_year && st.entry_year !== Number(f.entry_year)) return false;
-        if (q && !`${st.full_name} ${st.nis} ${st.phone || ''}`.toLowerCase().includes(q)) return false;
+        if (q && !`${st.full_name} ${st.nis} ${st.phone || ''} ${entryPeriodLabel(st)}`.toLowerCase().includes(q)) return false;
         return true;
       });
       countEl.textContent = `Data Siswa (${list.length})`;
@@ -1964,7 +1983,7 @@
             <div class="item-head">
               <div>
                 <div class="item-title">${esc(st.full_name)} ${isArchived ? '<span class="badge b-batal">Arsip / Keluar</span>' : ''}</div>
-                <div class="item-meta">${esc(st.nis)} · ${esc(cls?.name || '-')} · Masuk ${st.entry_year}${isArchived ? ` · Dihapus: ${fmtDate(st.deleted_at)}` : ''}</div>
+                <div class="item-meta">${esc(st.nis)} · ${esc(cls?.name || '-')} · Masuk ${esc(entryPeriodLabel(st))}${isArchived ? ` · Dihapus: ${fmtDate(st.deleted_at)}` : ''}</div>
               </div>
               ${isArchived ? `<span class="badge b-batal">Nonaktif</span>` : (st.status === 'dapat_job' ? `<span class="badge b-job">Dapat Job</span>` : `<span class="badge b-belum_bayar">Belajar</span>`)}
             </div>
@@ -1994,6 +2013,7 @@
 
     container.querySelector('#st-search').oninput = (e) => { f.search = e.target.value; drawStudentList(); };
     container.querySelector('#st-class').onchange = (e) => { f.class_id = e.target.value; drawStudentList(); };
+    container.querySelector('#st-month').onchange = (e) => { f.entry_month = e.target.value; drawStudentList(); };
     container.querySelector('#st-year').onchange = (e) => { f.entry_year = e.target.value; drawStudentList(); };
     container.querySelector('#st-show-archived').onchange = (e) => { f.show_archived = e.target.checked; drawStudentList(); };
     container.querySelector('#btn-add-student').onclick = showAddStudentModal;
@@ -2209,8 +2229,15 @@
         <button class="btn btn-sm btn-outline" data-close>Tutup</button>
       </div>
       <form id="edit-st-form">
-        <div class="form-grid">
+        <div class="form-grid" style="grid-template-columns:repeat(3,minmax(0,1fr));">
           <div class="field"><label>NIS *</label><input id="es-nis" required value="${esc(st.nis)}"/></div>
+          <div class="field">
+            <label>Bulan Masuk</label>
+            <select id="es-month">
+              <option value="">-- Pilih Bulan --</option>
+              ${MONTH_NAMES.slice(1).map((m, i) => `<option value="${i + 1}" ${Number(st.entry_month || 0) === i + 1 ? 'selected' : ''}>${m}</option>`).join('')}
+            </select>
+          </div>
           <div class="field"><label>Tahun Masuk *</label><input id="es-year" type="number" min="2020" max="2100" required value="${esc(st.entry_year)}"/></div>
         </div>
         <div class="field"><label>Nama Lengkap *</label><input id="es-name" required value="${esc(st.full_name)}"/></div>
@@ -2245,11 +2272,12 @@
         st.nis = el.querySelector('#es-nis').value.trim();
         st.full_name = el.querySelector('#es-name').value.trim();
         st.class_id = newClassId;
+        st.entry_month = el.querySelector('#es-month').value ? Number(el.querySelector('#es-month').value) : null;
         st.entry_year = Number(el.querySelector('#es-year').value);
         st.status = el.querySelector('#es-status').value;
         st.phone = el.querySelector('#es-phone').value.trim();
 
-        addAudit('student.updated', st.nis, `${st.full_name} (Kelas: ${oldClass} → ${newClass}) — ${reason}`);
+        addAudit('student.updated', st.nis, `${st.full_name} (Kelas: ${oldClass} → ${newClass}, Masuk: ${entryPeriodLabel(st)}) — ${reason}`);
         saveState();
         closeModal();
         toast('Data siswa berhasil diperbarui & tercatat di Audit Log!', 'success');
@@ -2355,7 +2383,7 @@
         <div class="item-head">
           <div>
             <div class="item-title" style="font-size:16.5px;">${esc(st.full_name)}</div>
-            <div class="item-meta">${esc(st.nis)} · ${esc(cls?.name || '-')} · Masuk ${st.entry_year}</div>
+            <div class="item-meta">${esc(st.nis)} · ${esc(cls?.name || '-')} · Masuk ${esc(entryPeriodLabel(st))}</div>
           </div>
           ${st.status === 'dapat_job' ? `<span class="badge b-job">Dapat Job</span>` : `<span class="badge b-belum_bayar">Belajar</span>`}
         </div>
@@ -3047,7 +3075,7 @@
           </div>
           <div class="topbar-actions">
             <button class="icon-btn" id="btn-account" title="Ganti Password & Keamanan">🔑 <span class="icon-btn-label">Akun</span></button>
-            <button class="icon-btn" id="btn-install-top" title="Pasang Aplikasi">📲 <span class="icon-btn-label">Pasang</span></button>
+            ${!isPwaInstalled() ? `<button class="icon-btn" id="btn-install-top" title="Pasang Aplikasi">📲 <span class="icon-btn-label">Pasang</span></button>` : ''}
             <button class="icon-btn" id="btn-logout">Keluar</button>
           </div>
         </header>
@@ -3076,7 +3104,8 @@
     `;
 
     document.getElementById('btn-account').onclick = showAccountSettingsModal;
-    document.getElementById('btn-install-top').onclick = showInstallHelp;
+    const installBtn = document.getElementById('btn-install-top');
+    if (installBtn) installBtn.onclick = showInstallHelp;
     document.getElementById('btn-logout').onclick = () => { saveSession(null); render(); };
 
     const view = document.getElementById('view-root');
@@ -3108,6 +3137,12 @@
         render();
       } catch (_) {}
     }
+  });
+
+  window.addEventListener('appinstalled', () => {
+    try { localStorage.setItem('lpk_tec_pwa_installed', '1'); } catch (_) {}
+    deferredInstallPrompt = null;
+    render();
   });
 
   window.addEventListener('beforeinstallprompt', (e) => {
