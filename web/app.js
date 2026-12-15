@@ -777,6 +777,7 @@
         </div>
         <div class="btn-row">
           <button class="btn btn-sm btn-primary" id="qa-input-manual">+ Input Transfer Manual</button>
+          ${isSachou() ? `<button class="btn btn-sm btn-success" id="qa-batch-paid">⚡ Pelunasan Masal (Sachou)</button>` : ''}
           <button class="btn btn-sm btn-outline-primary" id="qa-import">📥 Import Data Siswa</button>
           <button class="btn btn-sm btn-outline-primary" id="qa-reports">📑 Buka Laporan PDF / Excel</button>
           <button class="btn btn-sm btn-outline" id="qa-students">👥 Kelola Data Siswa</button>
@@ -788,6 +789,8 @@
     container.querySelector('#m-next').onclick = () => { ui.month = shiftMonth(ui.month, 1); render(); };
     container.querySelector('#btn-see-minus').onclick = () => { ui.tab = 'reports'; ui.reportTab = 'monthly-variance'; render(); };
     container.querySelector('#qa-input-manual').onclick = () => showManualInputModal(null);
+    const qb = container.querySelector('#qa-batch-paid');
+    if (qb) qb.onclick = showBatchPaidModal;
     container.querySelector('#qa-import').onclick = showImportStudentsModal;
     container.querySelector('#qa-reports').onclick = () => { ui.tab = 'reports'; render(); };
     container.querySelector('#qa-students').onclick = () => { ui.tab = 'students'; render(); };
@@ -860,11 +863,20 @@
           <select id="mi-dest">${db.bankAccounts.map((b) => `<option value="${b.id}">${esc(b.bank_name)} - ${esc(b.account_number)} (${esc(b.account_holder_name)})</option>`).join('')}</select>
         </div>
         <div class="field">
-          <label>Unggah Foto / PDF Bukti Transfer *</label>
+          <label>Unggah Foto / PDF Bukti Transfer</label>
           <input id="mi-file" type="file" accept=".jpg,.jpeg,.png,.pdf"/>
-          <small>Wajib disimpan untuk diverifikasi Sachou. (Kosongkan di demo bila ingin pakai contoh struk.)</small>
+          <small>Opsional untuk Sachou; wajib disimpan untuk pengajuan dari Admin.</small>
         </div>
-        <button class="btn btn-primary btn-block" type="submit">Simpan & Ajukan Persetujuan Sachou</button>
+        <div class="field">
+          <label>Keterangan / Catatan</label>
+          <input id="mi-note" placeholder="cth: Pembayaran lama sudah diterima sebelumnya"/>
+        </div>
+        ${isSachou() ? `
+          <div class="form-grid">
+            <button class="btn btn-outline-primary" type="submit" data-mode="pending">Simpan (Menunggu)</button>
+            <button class="btn btn-success" type="submit" data-mode="direct_paid">✓ Langsung Lunas (Sachou)</button>
+          </div>
+        ` : `<button class="btn btn-primary btn-block" type="submit" data-mode="pending">Simpan & Ajukan Persetujuan Sachou</button>`}
       </form>
     `, (el) => {
       el.querySelector('[data-close]').onclick = closeModal;
@@ -877,11 +889,18 @@
       invSel.onchange = fillAmt;
       fillAmt();
 
+      let submitMode = 'pending';
+      el.querySelectorAll('button[data-mode]').forEach((b) => {
+        b.onclick = () => { submitMode = b.dataset.mode; };
+      });
+
       el.querySelector('#man-in-form').onsubmit = (e) => {
         e.preventDefault();
         const inv = db.invoices.find((i) => i.id === Number(invSel.value));
         const amt = Number(amtInput.value || 0);
         const ref = el.querySelector('#mi-ref').value.trim();
+        const note = el.querySelector('#mi-note').value.trim();
+        const directPaid = submitMode === 'direct_paid' && isSachou();
 
         if (!inv || amt <= 0 || amt > remaining(inv)) {
           toast(`Nominal harus antara Rp1.000 dan sisa tagihan ${rupiah(inv ? remaining(inv) : 0)}.`, 'error');
@@ -896,6 +915,7 @@
         const f = el.querySelector('#mi-file')?.files?.[0];
         const finalize = (dataUrl) => {
           const pid = nextId(db.payments);
+          const trDate = el.querySelector('#mi-date').value;
           const p = {
             id: pid,
             payment_number: `PAY-2026-${String(pid).padStart(6, '0')}`,
@@ -907,24 +927,35 @@
             gross_amount: amt,
             gateway_fee: 0,
             net_amount: amt,
-            status: 'pending',
-            paid_at: null,
-            transfer_date: el.querySelector('#mi-date').value,
+            status: directPaid ? 'paid' : 'pending',
+            paid_at: directPaid ? `${trDate}T12:00:00+07:00` : null,
+            transfer_date: trDate,
             sender_bank_or_wallet: el.querySelector('#mi-bank').value,
             sender_account_name: el.querySelector('#mi-sname').value.trim(),
             reference_number: ref,
-            proof_label: f ? f.name : 'bukti-transfer-contoh.svg',
-            proof_data_url: dataUrl || window.LPK_SAMPLE_PROOF_DATA_URL,
+            notes: note || null,
+            proof_label: f ? f.name : (directPaid ? 'input-langsung-sachou' : 'bukti-transfer-contoh.svg'),
+            proof_data_url: dataUrl || (directPaid ? null : window.LPK_SAMPLE_PROOF_DATA_URL),
+            receipt_number: directPaid ? `KWT/LPK/2026/12/${String(pid).padStart(5, '0')}` : null,
+            verification_code: directPaid ? uuid() : null,
             input_by: session.user.name,
-            verified_by: null,
+            verified_by: directPaid ? `${session.user.name} (Langsung Lunas)` : null,
           };
           db.payments.push(p);
           syncInvoice(inv);
-          addAudit('payment.manual_submitted', p.payment_number, `Input manual ${p.sender_bank_or_wallet} ${rupiah(amt)} (Ref: ${ref}) — menunggu approval Sachou`);
+          addAudit(
+            directPaid ? 'payment.direct_paid_by_sachou' : 'payment.manual_submitted',
+            p.payment_number,
+            `${directPaid ? 'Langsung lunas Sachou' : 'Input manual'} ${p.sender_bank_or_wallet} ${rupiah(amt)} (Ref: ${ref})${note ? ' — ' + note : ''}`
+          );
           saveState();
           closeModal();
-          toast('Transfer manual berhasil disimpan & menunggu persetujuan Sachou!', 'success');
-          ui.tab = 'verify';
+          if (directPaid) {
+            toast(`Pembayaran ${rupiah(amt)} langsung tercatat LUNAS (status tagihan: ${statusLabel(inv.status)})!`, 'success');
+          } else {
+            toast('Transfer manual berhasil disimpan & menunggu persetujuan Sachou!', 'success');
+            ui.tab = 'verify';
+          }
           render();
         };
 
@@ -936,6 +967,204 @@
         } else {
           finalize(null);
         }
+      };
+    });
+  }
+
+  // ===================== PELUNASAN MASAL / BATCH (KHUSUS SACHOU) =====================
+  function showBatchPaidModal() {
+    if (!requireSachou('Pelunasan Masal (Batch)')) return;
+    const unpaidAll = db.invoices.filter((i) => i.status !== 'lunas' && i.status !== 'batal');
+    if (!unpaidAll.length) {
+      toast('Semua tagihan siswa sudah lunas!', 'info');
+      return;
+    }
+
+    const years = [...new Set(db.classes.map((c) => c.entry_year))].sort((a, b) => b - a);
+    const stages = [...new Set(unpaidAll.map((i) => i.stage_label))];
+
+    openModal(`
+      <div class="modal-header">
+        <h3>⚡ Pelunasan Masal (Khusus Sachou)</h3>
+        <button class="btn btn-sm btn-outline" data-close>Tutup</button>
+      </div>
+      <div class="card" style="background:#ECFDF5;border-color:#A7F3D0;margin-bottom:10px;padding:9px 12px;">
+        <div style="font-size:12px;color:#065F46;">
+          Pilih banyak siswa / tagihan sekaligus untuk langsung ditandai <strong>LUNAS</strong> beserta <strong>keterangan masal</strong>. Semua tercatat otomatis di Audit Log.
+        </div>
+      </div>
+
+      <div class="form-grid" style="margin-bottom:8px;">
+        <div class="field" style="margin:0;">
+          <label>Filter Kelas</label>
+          <select id="bp-class"><option value="">Semua Kelas</option>${db.classes.map((c) => `<option value="${c.id}">${esc(c.name)} (${c.entry_year})</option>`).join('')}</select>
+        </div>
+        <div class="field" style="margin:0;">
+          <label>Filter Tahun Masuk</label>
+          <select id="bp-year"><option value="">Semua Tahun</option>${years.map((y) => `<option value="${y}">${y}</option>`).join('')}</select>
+        </div>
+      </div>
+      <div class="field">
+        <label>Filter Tahap / Phase</label>
+        <select id="bp-stage"><option value="">Semua Tahap</option>${stages.map((s) => `<option value="${esc(s)}">${esc(s)}</option>`).join('')}</select>
+      </div>
+
+      <div class="btn-row" style="margin-bottom:6px;justify-content:space-between;">
+        <label style="font-size:12.5px;font-weight:700;cursor:pointer;">
+          <input type="checkbox" id="bp-check-all" style="width:auto;margin-right:6px;"/>Pilih Semua yang Ditampilkan
+        </label>
+        <span id="bp-selected-info" class="badge b-lunas">0 dipilih</span>
+      </div>
+
+      <div id="bp-list" class="import-preview" style="padding:4px;"></div>
+
+      <div class="form-grid" style="margin-top:10px;">
+        <div class="field">
+          <label>Tanggal Pembayaran *</label>
+          <input id="bp-date" type="date" value="${new Date().toISOString().slice(0, 10)}" required/>
+        </div>
+        <div class="field">
+          <label>Bank / Metode *</label>
+          <select id="bp-bank">
+            <option value="Transfer Lama / Rekap">Transfer Lama / Rekap</option>
+            <option value="DANA">DANA</option>
+            <option value="SeaBank">SeaBank</option>
+            <option value="BCA">BCA</option>
+            <option value="BRI">BRI</option>
+            <option value="BNI">BNI</option>
+            <option value="Mandiri">Mandiri</option>
+            <option value="Tunai Kantor">Tunai Kantor</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label>Keterangan Masal (Wajib) *</label>
+        <input id="bp-note" required placeholder="cth: Rekap pembayaran lama Batch Kelas A 2026"/>
+      </div>
+
+      <button class="btn btn-success btn-block" id="bp-submit" disabled>✓ Tandai Langsung Lunas</button>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      const clsSel = el.querySelector('#bp-class');
+      const yrSel = el.querySelector('#bp-year');
+      const stgSel = el.querySelector('#bp-stage');
+      const listEl = el.querySelector('#bp-list');
+      const checkAll = el.querySelector('#bp-check-all');
+      const infoEl = el.querySelector('#bp-selected-info');
+      const submitBtn = el.querySelector('#bp-submit');
+      const selectedIds = new Set();
+
+      const getFiltered = () => unpaidAll.filter((inv) => {
+        const st = getStudent(inv.student_id);
+        if (clsSel.value && st?.class_id !== Number(clsSel.value)) return false;
+        if (yrSel.value && st?.entry_year !== Number(yrSel.value)) return false;
+        if (stgSel.value && inv.stage_label !== stgSel.value) return false;
+        return true;
+      });
+
+      const updateInfo = () => {
+        let total = 0;
+        selectedIds.forEach((id) => {
+          const inv = db.invoices.find((i) => i.id === id);
+          if (inv) total += remaining(inv);
+        });
+        infoEl.textContent = `${selectedIds.size} tagihan · ${rupiah(total)}`;
+        submitBtn.disabled = selectedIds.size === 0;
+      };
+
+      const drawList = () => {
+        const rows = getFiltered();
+        if (!rows.length) {
+          listEl.innerHTML = '<div class="empty">Tidak ada tagihan belum lunas pada filter ini.</div>';
+          checkAll.checked = false;
+          updateInfo();
+          return;
+        }
+        listEl.innerHTML = `<table class="data"><tbody>${rows.map((inv) => {
+          const st = getStudent(inv.student_id);
+          const cls = getClass(st?.class_id);
+          const checked = selectedIds.has(inv.id) ? 'checked' : '';
+          return `<tr>
+            <td style="width:32px;"><input type="checkbox" data-bp-id="${inv.id}" ${checked} style="width:auto;"/></td>
+            <td><strong>${esc(st?.full_name)}</strong><br/><small class="text-muted">${esc(cls?.name)} (${st?.entry_year}) · ${esc(inv.stage_label)}</small></td>
+            <td class="text-right"><strong>${rupiah(remaining(inv))}</strong></td>
+          </tr>`;
+        }).join('')}</tbody></table>`;
+        listEl.querySelectorAll('[data-bp-id]').forEach((cb) => {
+          cb.onchange = () => {
+            const id = Number(cb.dataset.bpId);
+            if (cb.checked) selectedIds.add(id); else selectedIds.delete(id);
+            updateInfo();
+          };
+        });
+        checkAll.checked = rows.length > 0 && rows.every((r) => selectedIds.has(r.id));
+        updateInfo();
+      };
+
+      clsSel.onchange = drawList;
+      yrSel.onchange = drawList;
+      stgSel.onchange = drawList;
+      checkAll.onchange = () => {
+        const rows = getFiltered();
+        if (checkAll.checked) rows.forEach((r) => selectedIds.add(r.id));
+        else rows.forEach((r) => selectedIds.delete(r.id));
+        drawList();
+      };
+      drawList();
+
+      submitBtn.onclick = () => {
+        const note = el.querySelector('#bp-note').value.trim();
+        if (note.length < 3) {
+          toast('Isi keterangan masal terlebih dahulu (minimal 3 karakter).', 'error');
+          return;
+        }
+        const trDate = el.querySelector('#bp-date').value;
+        const bank = el.querySelector('#bp-bank').value;
+        let count = 0;
+        let sum = 0;
+
+        selectedIds.forEach((invId) => {
+          const inv = db.invoices.find((i) => i.id === invId);
+          if (!inv || inv.status === 'lunas' || inv.status === 'batal') return;
+          const amt = remaining(inv);
+          if (amt <= 0) return;
+          const pid = nextId(db.payments);
+          const ref = `BATCH-${trDate.replace(/-/g, '')}-${String(pid).padStart(4, '0')}`;
+          db.payments.push({
+            id: pid,
+            payment_number: `PAY-2026-${String(pid).padStart(6, '0')}`,
+            order_id: `LPK-BATCH-INV${inv.id}-${pid}`,
+            invoice_id: inv.id,
+            student_id: inv.student_id,
+            method: 'manual_transfer',
+            channel: bank.toLowerCase().replace(/\s+/g, '_'),
+            gross_amount: amt,
+            gateway_fee: 0,
+            net_amount: amt,
+            status: 'paid',
+            paid_at: `${trDate}T12:00:00+07:00`,
+            transfer_date: trDate,
+            sender_bank_or_wallet: bank,
+            sender_account_name: getStudent(inv.student_id)?.full_name || 'Siswa',
+            reference_number: ref,
+            notes: note,
+            proof_label: 'pelunasan-masal-sachou',
+            proof_data_url: null,
+            receipt_number: `KWT/LPK/2026/12/${String(pid).padStart(5, '0')}`,
+            verification_code: uuid(),
+            input_by: session.user.name,
+            verified_by: `${session.user.name} (Masal)`,
+          });
+          syncInvoice(inv);
+          count++;
+          sum += amt;
+        });
+
+        addAudit('payments.batch_paid_by_sachou', `batch (${count} tagihan)`, `${note} — Total ${rupiah(sum)} via ${bank}`);
+        saveState();
+        closeModal();
+        toast(`${count} tagihan (${rupiah(sum)}) berhasil langsung ditandai LUNAS!`, 'success');
+        render();
       };
     });
   }
@@ -1070,7 +1299,10 @@
     container.innerHTML = `
       <div class="section-title">
         <span>Verifikasi Transfer Manual (${pendingItems.length})</span>
-        <button class="btn btn-sm btn-primary" id="btn-new-manual">+ Input Transfer Manual</button>
+        <div class="btn-row">
+          ${isSachou() ? `<button class="btn btn-sm btn-success" id="btn-batch-manual">⚡ Pelunasan Masal</button>` : ''}
+          <button class="btn btn-sm btn-primary" id="btn-new-manual">+ Input Transfer Manual</button>
+        </div>
       </div>
 
       ${!isSachou() ? `
@@ -1142,6 +1374,8 @@
     `;
 
     container.querySelector('#btn-new-manual').onclick = () => showManualInputModal(null);
+    const bm = container.querySelector('#btn-batch-manual');
+    if (bm) bm.onclick = showBatchPaidModal;
     container.querySelectorAll('[data-view-proof]').forEach((b) => { b.onclick = () => showProofModal(db.payments.find((x) => x.id === Number(b.dataset.viewProof)), true); });
     container.querySelectorAll('[data-verify]').forEach((b) => { b.onclick = () => approveManualPayment(db.payments.find((x) => x.id === Number(b.dataset.verify))); });
     container.querySelectorAll('[data-reject]').forEach((b) => { b.onclick = () => openRejectPaymentModal(db.payments.find((x) => x.id === Number(b.dataset.reject))); });
