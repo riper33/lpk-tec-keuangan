@@ -326,12 +326,6 @@
     return { students: addedStudents, payments: addedPayments, totalPaid };
   }
 
-  // Otomatis muat rekap Excel sekali bila database masih kosong
-  if (db.students.length === 0 && window.LPK_TEC_EXCEL_DATA) {
-    loadTecExcelIntoDb(true);
-  }
-
-  ensureAuditChain();
   const saveState = () => localStorage.setItem(CFG.storageKeyState, JSON.stringify(db));
 
   let session = (() => {
@@ -393,6 +387,12 @@
   };
 
   const nextId = (arr) => arr.reduce((m, x) => Math.max(m, x.id || 0), 0) + 1;
+
+  // Otomatis muat rekap Excel sekali bila database masih kosong (setelah helper siap)
+  if (db.students.length === 0 && window.LPK_TEC_EXCEL_DATA) {
+    loadTecExcelIntoDb(true);
+  }
+  ensureAuditChain();
   const getStudent = (id) => db.students.find((s) => s.id === Number(id));
   const getClass = (id) => db.classes.find((c) => c.id === Number(id));
   const remaining = (inv) => inv.status === 'batal' ? 0 : Math.max(0, inv.target_amount - inv.paid_amount);
