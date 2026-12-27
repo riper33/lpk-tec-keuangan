@@ -980,3 +980,353 @@ table.data td {
   table.print-table th { background: #1E3A8A !important; color: #fff !important; padding: 6px; border: 1px solid #1E3A8A; }
   table.print-table td { padding: 6px; border: 1px solid #CBD5E1; }
 }
+
+/* ===================== MOBILE BANKING UI/UX REDESIGN ===================== */
+body {
+  background: #F4F6FA;
+}
+.app-shell {
+  background: #F4F6FA;
+}
+.card {
+  border-radius: 18px;
+  border: 1px solid rgba(226, 232, 240, 0.85);
+  box-shadow: 0 4px 18px rgba(15, 23, 42, 0.045);
+  padding: 16px;
+}
+
+/* Hero Banking Card */
+.bank-hero {
+  position: relative;
+  overflow: hidden;
+  border-radius: 22px;
+  padding: 20px 18px 18px;
+  margin-bottom: 14px;
+  color: #FFFFFF;
+  background:
+    radial-gradient(circle at 92% 12%, rgba(56, 189, 248, 0.34), transparent 44%),
+    radial-gradient(circle at 8% 95%, rgba(212, 175, 55, 0.22), transparent 42%),
+    linear-gradient(135deg, #0F172A 0%, #1E3A8A 58%, #2563EB 100%);
+  box-shadow: 0 14px 32px rgba(30, 58, 138, 0.28);
+}
+.bank-hero-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.bank-hero-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  color: rgba(226, 232, 240, 0.88);
+  text-transform: uppercase;
+}
+.bank-eye-btn {
+  border: 1px solid rgba(255, 255, 255, 0.26);
+  background: rgba(255, 255, 255, 0.14);
+  color: #FFFFFF;
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  backdrop-filter: blur(6px);
+}
+.bank-eye-btn:hover { background: rgba(255, 255, 255, 0.24); }
+.bank-hero-amount {
+  font-size: 28px;
+  font-weight: 800;
+  letter-spacing: -0.6px;
+  line-height: 1.15;
+  margin: 2px 0 8px;
+}
+@media (max-width: 440px) {
+  .bank-hero-amount { font-size: 23px; }
+}
+.bank-hero-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: rgba(241, 245, 249, 0.9);
+  margin-bottom: 14px;
+}
+.bank-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(16, 185, 129, 0.24);
+  color: #A7F3D0;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+}
+.bank-pill.minus {
+  background: rgba(239, 68, 68, 0.24);
+  color: #FECACA;
+  border-color: rgba(239, 68, 68, 0.35);
+}
+.bank-hero-track {
+  height: 8px;
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+  overflow: hidden;
+  margin-bottom: 10px;
+}
+.bank-hero-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #34D399 0%, #38BDF8 100%);
+  transition: width 0.4s ease;
+}
+.bank-hero-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: rgba(226, 232, 240, 0.92);
+}
+
+/* Circular Quick Actions (Mobile Banking Style) */
+.bank-actions {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.bank-act-btn {
+  border: 1px solid rgba(226, 232, 240, 0.9);
+  background: #FFFFFF;
+  border-radius: 16px;
+  padding: 12px 6px 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  box-shadow: 0 3px 12px rgba(15, 23, 42, 0.04);
+  transition: transform 0.12s ease, box-shadow 0.15s ease;
+}
+.bank-act-btn:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 20px rgba(30, 58, 138, 0.1);
+}
+.bank-act-btn:active { transform: scale(0.97); }
+.bank-act-ico {
+  width: 42px;
+  height: 42px;
+  border-radius: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 19px;
+}
+.bank-act-ico.blue { background: #EFF6FF; color: #1E3A8A; }
+.bank-act-ico.green { background: #ECFDF5; color: #059669; }
+.bank-act-ico.amber { background: #FFFBEB; color: #D97706; }
+.bank-act-ico.indigo { background: #EEF2FF; color: #4338CA; }
+.bank-act-lbl {
+  font-size: 11px;
+  font-weight: 700;
+  color: #1E293B;
+  text-align: center;
+  line-height: 1.2;
+}
+
+/* Charts Layout */
+.charts-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+@media (min-width: 780px) {
+  .charts-grid {
+    grid-template-columns: 1.35fr 1fr;
+  }
+}
+.charts-grid .card { margin-bottom: 0; }
+
+.chart-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.chart-title {
+  font-size: 14.5px;
+  font-weight: 800;
+  color: #0F172A;
+}
+.chart-sub {
+  font-size: 11.5px;
+  color: #64748B;
+  margin-top: 2px;
+}
+
+/* SVG Bar Chart */
+.bar-chart-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+/* SVG Donut Chart */
+.donut-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.donut-svg-box {
+  position: relative;
+  width: 138px;
+  height: 138px;
+  flex-shrink: 0;
+  margin: 0 auto;
+}
+.donut-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  pointer-events: none;
+}
+.donut-center strong { font-size: 20px; font-weight: 800; color: #0F172A; line-height: 1; }
+.donut-center span { font-size: 10px; color: #64748B; font-weight: 600; margin-top: 3px; }
+.donut-legend {
+  flex: 1;
+  min-width: 150px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.legend-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.legend-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: #334155;
+  font-weight: 600;
+}
+.legend-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+/* Class Progress Bars */
+.cls-prog-item { margin-bottom: 10px; }
+.cls-prog-item:last-child { margin-bottom: 0; }
+.cls-prog-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  margin-bottom: 4px;
+  gap: 8px;
+}
+.cls-prog-track {
+  height: 7px;
+  background: #E2E8F0;
+  border-radius: 999px;
+  overflow: hidden;
+}
+.cls-prog-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #1E3A8A, #0EA5E9);
+}
+
+/* Banking Mutation Feed (Recent Transactions) */
+.mut-row {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 10px 0;
+  border-bottom: 1px solid #F1F5F9;
+}
+.mut-row:last-child { border-bottom: none; padding-bottom: 2px; }
+.mut-ico {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  background: #ECFDF5;
+  color: #059669;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  font-weight: 800;
+  flex-shrink: 0;
+}
+.mut-ico.pending { background: #DBEAFE; color: #1E40AF; }
+.mut-body { flex: 1; min-width: 0; }
+.mut-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: #0F172A;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mut-meta { font-size: 11px; color: #64748B; margin-top: 2px; }
+.mut-amt { text-align: right; flex-shrink: 0; }
+.mut-amt strong { font-size: 13px; font-weight: 800; color: #059669; display: block; }
+.mut-amt.pending strong { color: #1E40AF; }
+.mut-amt small { font-size: 10px; color: #94A3B8; }
+
+/* Month Switcher Pill */
+.month-pill-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  border-radius: 14px;
+  padding: 6px 8px;
+  margin-bottom: 12px;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.03);
+}
+.month-pill-bar strong { font-size: 14px; color: #0F172A; }
+.month-nav-btn {
+  border: 1px solid #E2E8F0;
+  background: #F8FAFC;
+  color: #1E293B;
+  border-radius: 10px;
+  padding: 6px 11px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.month-nav-btn:hover { background: #EFF6FF; border-color: #BFDBFE; color: #1E3A8A; }
+
+/* Crisp Frosted Bottom Nav on Mobile */
+@media (max-width: 819px) {
+  .bottom-nav {
+    background: rgba(255, 255, 255, 0.94);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-top: 1px solid rgba(226, 232, 240, 0.9);
+    box-shadow: 0 -6px 24px rgba(15, 23, 42, 0.06);
+  }
+}

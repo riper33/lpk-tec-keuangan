@@ -1569,6 +1569,139 @@
     return new Date(y, m - 1, 1).toLocaleDateString('id-ID', { month: 'long', year: 'numeric' });
   }
 
+  function compactRupiah(n) {
+    const abs = Math.abs(Number(n || 0));
+    const sign = n < 0 ? '-' : '';
+    if (abs >= 1e9) return `${sign}${(abs / 1e9).toFixed(2).replace('.', ',')}M`;
+    if (abs >= 1e6) return `${sign}${Math.round(abs / 1e6)}jt`;
+    if (abs >= 1e3) return `${sign}${Math.round(abs / 1e3)}rb`;
+    return `${sign}${Math.round(abs)}`;
+  }
+
+  function buildMonthlyTrendSvg(activeMonth) {
+    const months = [];
+    for (let d = -5; d <= 0; d++) months.push(shiftMonth(activeMonth, d));
+    const series = months.map((m) => {
+      const cashNet = db.payments
+        .filter((p) => p.status === 'paid' && (p.paid_at || p.transfer_date || '').startsWith(m))
+        .reduce((a, p) => a + Number(p.net_amount ?? p.gross_amount ?? 0), 0);
+      const label = new Date(Number(m.slice(0, 4)), Number(m.slice(5, 7)) - 1, 1)
+        .toLocaleDateString('id-ID', { month: 'short' });
+      return { month: m, label, value: cashNet };
+    });
+    const maxVal = Math.max(1, ...series.map((s) => s.value));
+    const W = 380, H = 165, padTop = 26, padBot = 28, padX = 16;
+    const chartH = H - padTop - padBot;
+    const slotW = (W - padX * 2) / series.length;
+    const barW = Math.min(34, slotW * 0.56);
+
+    const gridLines = [0, 0.5, 1].map((t) => {
+      const y = padTop + chartH * (1 - t);
+      return `<line x1="${padX}" y1="${y}" x2="${W - padX}" y2="${y}" stroke="#E2E8F0" stroke-dasharray="3 3" stroke-width="1"/>`;
+    }).join('');
+
+    const bars = series.map((s, i) => {
+      const h = s.value > 0 ? Math.max(8, (s.value / maxVal) * chartH) : 4;
+      const x = padX + i * slotW + (slotW - barW) / 2;
+      const y = padTop + chartH - h;
+      const isCur = s.month === activeMonth;
+      const fill = isCur ? 'url(#barGradActive)' : (s.value > 0 ? '#93C5FD' : '#E2E8F0');
+      const valText = s.value > 0 ? compactRupiah(s.value) : '0';
+      return `
+        <g>
+          <rect x="${x}" y="${y}" width="${barW}" height="${h}" rx="7" fill="${fill}"/>
+          <text x="${x + barW / 2}" y="${y - 6}" text-anchor="middle" font-size="9.5" font-weight="${isCur ? '800' : '600'}" fill="${isCur ? '#1E3A8A' : '#64748B'}">${valText}</text>
+          <text x="${x + barW / 2}" y="${H - 9}" text-anchor="middle" font-size="10.5" font-weight="${isCur ? '800' : '600'}" fill="${isCur ? '#0F172A' : '#64748B'}">${s.label}</text>
+        </g>
+      `;
+    }).join('');
+
+    return `
+      <svg class="bar-chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Grafik Arus Kas 6 Bulan">
+        <defs>
+          <linearGradient id="barGradActive" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#0EA5E9"/>
+            <stop offset="100%" stop-color="#1E3A8A"/>
+          </linearGradient>
+        </defs>
+        ${gridLines}
+        ${bars}
+      </svg>
+    `;
+  }
+
+  function buildTargetDonutHtml(mv, pendingCount) {
+    const target = Math.max(1, Number(mv.target || 0));
+    const paid = Math.min(target, Math.max(0, Number(mv.realized || 0)));
+    const minus = Math.max(0, target - paid);
+    const pct = Math.min(100, Math.max(0, Number(mv.pct || 0)));
+    const r = 52, cx = 69, cy = 69;
+    const circ = 2 * Math.PI * r;
+    const paidLen = (paid / target) * circ;
+    const minusLen = (minus / target) * circ;
+
+    return `
+      <div class="donut-wrap">
+        <div class="donut-svg-box">
+          <svg viewBox="0 0 138 138" width="138" height="138">
+            <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#F1F5F9" stroke-width="15"/>
+            <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#EF4444" stroke-width="15"
+              stroke-dasharray="${minusLen} ${circ}" stroke-dashoffset="${-paidLen}"
+              transform="rotate(-90 ${cx} ${cy})" opacity="0.88"/>
+            <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#10B981" stroke-width="15"
+              stroke-linecap="round" stroke-dasharray="${paidLen} ${circ}"
+              transform="rotate(-90 ${cx} ${cy})"/>
+          </svg>
+          <div class="donut-center">
+            <strong>${pct.toFixed(1)}%</strong>
+            <span>Tercapai</span>
+          </div>
+        </div>
+        <div class="donut-legend">
+          <div class="legend-row">
+            <span class="legend-left"><span class="legend-dot" style="background:#10B981;"></span>Terbayar</span>
+            <strong class="text-success">${compactRupiah(mv.realized)}</strong>
+          </div>
+          <div class="legend-row">
+            <span class="legend-left"><span class="legend-dot" style="background:#EF4444;"></span>Sisa / Minus</span>
+            <strong class="text-danger">${compactRupiah(minus)}</strong>
+          </div>
+          <div class="legend-row">
+            <span class="legend-left"><span class="legend-dot" style="background:#3B82F6;"></span>Pending Sachou</span>
+            <strong class="text-primary">${pendingCount} bukti</strong>
+          </div>
+          <div style="border-top:1px solid #E2E8F0;padding-top:7px;font-size:11px;color:#64748B;">
+            Total Target: <strong style="color:#0F172A;">${rupiah(mv.target)}</strong>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function buildClassProgressHtml() {
+    const stats = db.classes.map((c) => {
+      const stIds = new Set(db.students.filter((s) => s.class_id === c.id && !s.deleted_at).map((s) => s.id));
+      const invs = db.invoices.filter((i) => stIds.has(i.student_id) && i.status !== 'batal');
+      const target = invs.reduce((a, i) => a + i.target_amount, 0);
+      const paid = invs.reduce((a, i) => a + i.paid_amount, 0);
+      const pct = target > 0 ? Math.min(100, (paid / target) * 100) : 0;
+      return { name: c.name, students: stIds.size, target, paid, pct };
+    }).filter((x) => x.students > 0 && x.target > 0)
+      .sort((a, b) => b.target - a.target)
+      .slice(0, 5);
+
+    if (!stats.length) return '<div class="empty">Belum ada data kelas.</div>';
+    return stats.map((s) => `
+      <div class="cls-prog-item">
+        <div class="cls-prog-top">
+          <span><strong>${esc(s.name)}</strong> <small class="text-muted">(${s.students} siswa)</small></span>
+          <span><strong>${s.pct.toFixed(0)}%</strong> · <small class="text-muted">${compactRupiah(s.paid)}/${compactRupiah(s.target)}</small></span>
+        </div>
+        <div class="cls-prog-track"><div class="cls-prog-fill" style="width:${s.pct}%;"></div></div>
+      </div>
+    `).join('');
+  }
+
   function renderHome(container) {
     const mv = calcMonthlyVariance(ui.month);
     const today = new Date().toISOString().slice(0, 10);
@@ -1578,40 +1711,66 @@
     const overdueCount = db.invoices.filter((i) => ['terlambat', 'sebagian'].includes(i.status)).length;
     const jobCount = db.students.filter((s) => s.status === 'dapat_job').length;
     const integrity = verifyAuditChain();
+    const isMinus = mv.variance < 0;
+    const pct = Math.min(100, Math.max(0, mv.pct));
+    const hideAmt = ui.hideBalance === true;
+    const mask = (str) => hideAmt ? '••••••••' : str;
+
+    const recentTx = [...db.payments]
+      .sort((a, b) => Number(b.id || 0) - Number(a.id || 0))
+      .slice(0, 5);
 
     container.innerHTML = `
-      <div class="card">
-        <div class="month-bar">
-          <button class="btn btn-sm btn-outline" id="m-prev">‹ Sebelumnya</button>
-          <strong>${esc(monthLabel(ui.month))}</strong>
-          <button class="btn btn-sm btn-outline" id="m-next">Berikutnya ›</button>
+      <div class="month-pill-bar">
+        <button class="month-nav-btn" id="m-prev">‹ Sebelumnya</button>
+        <strong>${esc(monthLabel(ui.month))}</strong>
+        <button class="month-nav-btn" id="m-next">Berikutnya ›</button>
+      </div>
+
+      <div class="bank-hero">
+        <div class="bank-hero-top">
+          <span class="bank-hero-label">Saldo Kas Masuk Bersih · ${esc(ui.month)}</span>
+          <button class="bank-eye-btn" id="btn-toggle-eye">${hideAmt ? '👁 Tampilkan' : '🙈 Sembunyikan'}</button>
+        </div>
+        <div class="bank-hero-amount">${mask(rupiah(mv.cashNet))}</div>
+        <div class="bank-hero-meta">
+          <span class="bank-pill ${isMinus ? 'minus' : ''}">${isMinus ? '▼' : '▲'} ${pct.toFixed(1)}% dari target</span>
+          <span>Hari ini: <strong>${mask(rupiah(todayNet))}</strong> (${paidToday.length} trx)</span>
+        </div>
+        <div class="bank-hero-track">
+          <div class="bank-hero-fill" style="width:${pct}%;"></div>
+        </div>
+        <div class="bank-hero-foot">
+          <span>Target: <strong>${mask(rupiah(mv.target))}</strong> ${isSachou() ? `<button class="bank-eye-btn" data-edit-monthly-target style="margin-left:4px;padding:2px 8px;">✏️ Edit</button>` : ''}</span>
+          <span>${isMinus ? 'Minus' : 'Surplus'}: <strong style="color:${isMinus ? '#FECACA' : '#A7F3D0'};">${mask(signedRupiah(mv.variance))}</strong></span>
         </div>
       </div>
 
-      <div class="kpi-grid-4">
-        <div class="card kpi-card-accent">
-          <div class="kpi-label">Pemasukan Hari Ini (Net)</div>
-          <div class="kpi-value text-primary">${rupiah(todayNet)}</div>
-          <div class="kpi-sub">${paidToday.length} transaksi lunas</div>
-        </div>
-        <div class="card kpi-card-accent green">
-          <div class="kpi-label">Cash-In Bulan Ini (Net)</div>
-          <div class="kpi-value text-success">${rupiah(mv.cashNet)}</div>
-          <div class="kpi-sub">Fee MDR/VA: ${rupiah(mv.feeTotal)}</div>
-        </div>
-        <div class="card kpi-card-accent red">
-          <div class="kpi-label">Selisih / Minus Bulan Ini</div>
-          <div class="kpi-value ${mv.variance < 0 ? 'text-danger' : 'text-success'}">${signedRupiah(mv.variance)}</div>
-          <div class="kpi-sub">${mv.shortfall.length} tagihan kurang bayar</div>
-        </div>
-        <div class="card kpi-card-accent amber">
-          <div class="kpi-label">Total Siswa / Dapat Job</div>
-          <div class="kpi-value">${db.students.length} <span style="font-size:13px;color:#059669;">(${jobCount} job)</span></div>
-          <div class="kpi-sub">${overdueCount} tagihan terlambat/sebagian</div>
-        </div>
+      <div class="bank-actions">
+        <button class="bank-act-btn" id="qa-input-manual">
+          <span class="bank-act-ico blue">＋</span>
+          <span class="bank-act-lbl">Input<br/>Manual</span>
+        </button>
+        ${isSachou() ? `
+          <button class="bank-act-btn" id="qa-batch-paid">
+            <span class="bank-act-ico green">⚡</span>
+            <span class="bank-act-lbl">Pelunasan<br/>Masal</span>
+          </button>
+        ` : `
+          <button class="bank-act-btn" id="qa-import">
+            <span class="bank-act-ico green">📥</span>
+            <span class="bank-act-lbl">Import<br/>Siswa</span>
+          </button>
+        `}
+        <button class="bank-act-btn" id="qa-students">
+          <span class="bank-act-ico amber">👥</span>
+          <span class="bank-act-lbl">Data<br/>Siswa</span>
+        </button>
+        <button class="bank-act-btn" id="qa-reports">
+          <span class="bank-act-ico indigo">📑</span>
+          <span class="bank-act-lbl">Laporan<br/>PDF/XLS</span>
+        </button>
       </div>
-
-      ${varianceCardHtml(mv, true)}
 
       ${pendingManual > 0 ? `
         <div class="card card-alert" id="card-pending">
@@ -1623,40 +1782,114 @@
         </div>
       ` : ''}
 
+      <div class="charts-grid">
+        <div class="card">
+          <div class="chart-head">
+            <div>
+              <div class="chart-title">Tren Arus Kas 6 Bulan</div>
+              <div class="chart-sub">Total pembayaran lunas (net) per bulan</div>
+            </div>
+            <span class="badge b-lunas">Live</span>
+          </div>
+          ${buildMonthlyTrendSvg(ui.month)}
+        </div>
+        <div class="card">
+          <div class="chart-head">
+            <div>
+              <div class="chart-title">Rasio Target Bulan Ini</div>
+              <div class="chart-sub">Realisasi vs sisa / minus</div>
+            </div>
+            <button class="btn btn-sm btn-outline-danger" id="btn-see-minus" style="padding:4px 8px;font-size:11px;">Lihat Minus →</button>
+          </div>
+          ${buildTargetDonutHtml(mv, pendingManual)}
+        </div>
+      </div>
+
+      <div class="charts-grid">
+        <div class="card">
+          <div class="chart-head">
+            <div>
+              <div class="chart-title">Progress Pembayaran per Kelas</div>
+              <div class="chart-sub">Top 5 kelas berdasarkan total target</div>
+            </div>
+            <span class="badge b-belum_bayar">${db.students.length} siswa · ${jobCount} job</span>
+          </div>
+          ${buildClassProgressHtml()}
+        </div>
+
+        <div class="card">
+          <div class="chart-head">
+            <div>
+              <div class="chart-title">Mutasi Terakhir</div>
+              <div class="chart-sub">5 aktivitas pembayaran terbaru</div>
+            </div>
+            <span class="badge ${integrity.valid ? 'b-lunas' : 'b-terlambat'}">${integrity.valid ? '✓ Audit Valid' : '⚠ Hash Rusak'}</span>
+          </div>
+          ${recentTx.length ? recentTx.map((p) => {
+            const st = getStudent(p.student_id);
+            const isPend = p.status === 'pending';
+            return `
+              <div class="mut-row">
+                <div class="mut-ico ${isPend ? 'pending' : ''}">${isPend ? '⏳' : '↓'}</div>
+                <div class="mut-body">
+                  <div class="mut-name">${esc(st?.full_name || 'Siswa')}</div>
+                  <div class="mut-meta">${esc(p.sender_bank_or_wallet || p.method.toUpperCase())} · ${fmtDate(p.paid_at || p.transfer_date)}</div>
+                </div>
+                <div class="mut-amt ${isPend ? 'pending' : ''}">
+                  <strong>${isPend ? '' : '+'}${mask(rupiah(p.net_amount ?? p.gross_amount))}</strong>
+                  <small>${isPend ? 'Pending' : 'Lunas'}</small>
+                </div>
+              </div>
+            `;
+          }).join('') : '<div class="empty">Belum ada mutasi transaksi.</div>'}
+        </div>
+      </div>
+
       ${isSachou() && window.LPK_TEC_EXCEL_DATA && db.excel_version !== window.LPK_TEC_EXCEL_DATA.version ? `
         <div class="card card-alert" id="card-sync-excel">
           <div class="item-head">
             <strong>📊 Data Excel & Kelas Absensi Des 2026 Tersedia</strong>
             <span class="badge b-lunas">Muat Sekarang →</span>
           </div>
-          <div class="item-meta">Klik untuk memuat <strong>286 siswa (Rp818.150.000)</strong>, <strong>9 Matching Job</strong>, dan pembagian kelas terbaru (Singgih, Rowi, Khaerul, Esti Sensei).</div>
+          <div class="item-meta">Klik untuk memuat data Excel terbaru dan pembagian kelas (Singgih, Rowi, Khaerul, Esti Sensei).</div>
         </div>
       ` : ''}
 
-      <div class="card">
-        <div class="item-head" style="margin-bottom:8px;">
-          <strong class="item-title">Aksi Cepat Tim Keuangan</strong>
-          <span class="badge ${integrity.valid ? 'b-lunas' : 'b-terlambat'}">${integrity.valid ? '✓ Audit Hash Valid' : '⚠ Hash Rusak'}</span>
+      <div class="kpi-grid-4">
+        <div class="card kpi-card-accent">
+          <div class="kpi-label">Siswa Aktif</div>
+          <div class="kpi-value text-primary">${db.students.length}</div>
+          <div class="kpi-sub">${jobCount} sudah dapat job</div>
         </div>
-        <div class="btn-row">
-          <button class="btn btn-sm btn-primary" id="qa-input-manual">+ Input Transfer Manual</button>
-          ${isSachou() ? `<button class="btn btn-sm btn-success" id="qa-batch-paid">⚡ Pelunasan Masal (Sachou)</button>` : ''}
-          <button class="btn btn-sm btn-outline-primary" id="qa-import">📥 Import Data Siswa</button>
-          <button class="btn btn-sm btn-outline-primary" id="qa-reports">📑 Buka Laporan PDF / Excel</button>
-          <button class="btn btn-sm btn-outline" id="qa-students">👥 Kelola Data Siswa</button>
+        <div class="card kpi-card-accent red">
+          <div class="kpi-label">Tagihan Belum Lunas</div>
+          <div class="kpi-value text-danger">${overdueCount}</div>
+          <div class="kpi-sub">${mv.shortfall.length} masuk minus bulan ini</div>
+        </div>
+        <div class="card kpi-card-accent green">
+          <div class="kpi-label">Fee MDR / VA DOKU</div>
+          <div class="kpi-value text-muted">${mask(rupiah(mv.feeTotal))}</div>
+          <div class="kpi-sub">Total potongan gateway</div>
+        </div>
+        <div class="card kpi-card-accent amber">
+          <div class="kpi-label">Status Sinkronisasi</div>
+          <div class="kpi-value" style="font-size:15px;">${isCloudEnabled() && cloud.status === 'synced' ? '🟢 Online' : '🟡 Syncing'}</div>
+          <div class="kpi-sub">${isCloudEnabled() ? 'Auto-sync Supabase aktif' : 'Mode lokal browser'}</div>
         </div>
       </div>
     `;
 
     container.querySelector('#m-prev').onclick = () => { ui.month = shiftMonth(ui.month, -1); render(); };
     container.querySelector('#m-next').onclick = () => { ui.month = shiftMonth(ui.month, 1); render(); };
+    container.querySelector('#btn-toggle-eye').onclick = () => { ui.hideBalance = !ui.hideBalance; renderHome(container); };
     const emtBtn = container.querySelector('[data-edit-monthly-target]');
     if (emtBtn) emtBtn.onclick = () => showEditMonthlyTargetModal(ui.month, mv);
     container.querySelector('#btn-see-minus').onclick = () => { ui.tab = 'reports'; ui.reportTab = 'monthly-variance'; render(); };
     container.querySelector('#qa-input-manual').onclick = () => showManualInputModal(null);
     const qb = container.querySelector('#qa-batch-paid');
     if (qb) qb.onclick = showBatchPaidModal;
-    container.querySelector('#qa-import').onclick = showImportStudentsModal;
+    const qi = container.querySelector('#qa-import');
+    if (qi) qi.onclick = showImportStudentsModal;
     container.querySelector('#qa-reports').onclick = () => { ui.tab = 'reports'; render(); };
     container.querySelector('#qa-students').onclick = () => { ui.tab = 'students'; render(); };
     const pc = container.querySelector('#card-pending');
@@ -1664,7 +1897,7 @@
     const se = container.querySelector('#card-sync-excel');
     if (se) {
       se.onclick = () => {
-        if (!confirm('Muat seluruh data Excel LPK Tokyo (286 siswa + 9 Matching Job + kelas terbaru Des 2026)? Data lokal lama di browser ini akan digantikan oleh data Excel.')) return;
+        if (!confirm('Muat seluruh data Excel LPK Tokyo? Data lokal lama di browser ini akan digantikan oleh data Excel.')) return;
         const r = loadTecExcelIntoDb(true);
         toast(`Berhasil memuat ${r.students} siswa & ${r.payments} pembayaran (${rupiah(r.totalPaid)})!`, 'success');
         render();
