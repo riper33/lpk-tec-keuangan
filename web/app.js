@@ -1672,6 +1672,7 @@
       qr: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3z"/><path d="M17 17h4v4h-4z"/><path d="M21 14v.01"/>',
       search: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/>',
       zap: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+      trendingUp: '<polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/>',
       key: '<path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/>',
     };
     return `<svg ${attr}>${paths[name] || ''}</svg>`;
@@ -1820,6 +1821,129 @@
     }).join('');
   }
 
+  function showAnalyticsForecastModal() {
+    const activeStudents = db.students.filter((s) => !s.deleted_at);
+    const activeIds = new Set(activeStudents.map((s) => s.id));
+    const activeInvs = db.invoices.filter((i) => activeIds.has(i.student_id) && i.status !== 'batal');
+
+    const totalTarget = activeInvs.reduce((a, i) => a + Number(i.target_amount || 0), 0);
+    const totalPaid = activeInvs.reduce((a, i) => a + Number(i.paid_amount || 0), 0);
+    const totalRem = Math.max(0, totalTarget - totalPaid);
+    const healthPct = totalTarget > 0 ? Math.min(100, (totalPaid / totalTarget) * 100) : 0;
+
+    const belajarRem = activeInvs.filter((i) => i.payment_type !== 'job').reduce((a, i) => a + remaining(i), 0);
+    const jobRem = activeInvs.filter((i) => i.payment_type === 'job').reduce((a, i) => a + remaining(i), 0);
+
+    // Breakdown metode pembayaran (lunas)
+    const paidAll = db.payments.filter((p) => p.status === 'paid' && activeIds.has(p.student_id));
+    const chMap = { 'Rekap Excel': 0, 'Transfer Manual': 0, 'QRIS / VA DOKU': 0 };
+    for (const p of paidAll) {
+      const amt = Number(p.net_amount ?? p.gross_amount ?? 0);
+      if (p.channel === 'rekap_excel' || p.sender_bank_or_wallet === 'Rekap Excel') chMap['Rekap Excel'] += amt;
+      else if (p.method === 'manual_transfer') chMap['Transfer Manual'] += amt;
+      else chMap['QRIS / VA DOKU'] += amt;
+    }
+    const chMax = Math.max(1, ...Object.values(chMap));
+
+    // Top 5 prioritas penagihan (mengecualikan Menunggu Sachou)
+    const priorityMap = new Map();
+    for (const inv of activeInvs) {
+      if (inv.status === 'lunas' || inv.status === 'menunggu') continue;
+      const rem = remaining(inv);
+      if (rem <= 0) continue;
+      const st = getStudent(inv.student_id);
+      if (!st) continue;
+      const cur = priorityMap.get(st.id) || { st, rem: 0, count: 0 };
+      cur.rem += rem;
+      cur.count += 1;
+      priorityMap.set(st.id, cur);
+    }
+    const topPriority = [...priorityMap.values()].sort((a, b) => b.rem - a.rem).slice(0, 5);
+    const avgPaid = activeStudents.length > 0 ? Math.round(totalPaid / activeStudents.length) : 0;
+
+    openModal(`
+      <div class="modal-header">
+        <h3>Proyeksi & Analitik Kas</h3>
+        <button class="btn btn-sm btn-outline" data-close>Tutup</button>
+      </div>
+
+      <div class="bank-hero-clean" style="padding:14px 16px;margin-bottom:12px;">
+        <div class="bank-hero-label">Kesehatan Pelunasan Keseluruhan</div>
+        <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-top:4px;">
+          <strong style="font-size:24px;">${healthPct.toFixed(1)}%</strong>
+          <span style="font-size:11.5px;color:#BFDBFE;">Rata-rata masuk: <strong>${rupiah(avgPaid)}/siswa</strong></span>
+        </div>
+        <div class="bank-hero-track" style="margin:8px 0 6px;">
+          <div class="bank-hero-fill" style="width:${healthPct}%;"></div>
+        </div>
+        <div style="display:flex;justify-content:space-between;font-size:11px;color:#E2E8F0;">
+          <span>Piutang Belajar: <strong>${compactRupiah(belajarRem)}</strong></span>
+          <span>Piutang Job: <strong>${compactRupiah(jobRem)}</strong></span>
+        </div>
+      </div>
+
+      <div class="card" style="background:#F8FAFC;border-color:#CBD5E1;padding:12px;margin-bottom:12px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <strong style="font-size:12.5px;color:#0F172A;">Simulasi Penagihan Piutang</strong>
+          <span class="badge b-menunggu" id="fc-pct-badge">50% tertagih</span>
+        </div>
+        <input type="range" id="fc-slider" min="10" max="100" step="5" value="50" style="width:100%;accent-color:#1E3A8A;cursor:pointer;"/>
+        <div class="kv-row" style="margin-top:6px;"><span>Total Piutang Aktif</span><strong>${rupiah(totalRem)}</strong></div>
+        <div class="kv-row"><span>Estimasi Kas Masuk Baru</span><strong class="text-success" id="fc-inflow">+${rupiah(totalRem * 0.5)}</strong></div>
+        <div class="kv-row"><span>Proyeksi Sisa Piutang</span><strong class="text-danger" id="fc-left">${rupiah(totalRem * 0.5)}</strong></div>
+        <div class="kv-row" style="border-top:1px solid #CBD5E1;padding-top:6px;"><span>Proyeksi Total Saldo Kas</span><strong class="text-primary" id="fc-total">${rupiah(totalPaid + totalRem * 0.5)}</strong></div>
+      </div>
+
+      <div style="font-size:12.5px;font-weight:800;color:#0F172A;margin-bottom:6px;">Sumber Kas Masuk (Lunas)</div>
+      <div class="card" style="padding:10px 12px;margin-bottom:12px;">
+        ${Object.entries(chMap).map(([label, val]) => {
+          const pct = Math.max(val > 0 ? 5 : 0, Math.round((val / chMax) * 100));
+          return `
+            <div class="cls-prog-item">
+              <div class="cls-prog-top">
+                <span>${esc(label)}</span>
+                <strong>${compactRupiah(val)}</strong>
+              </div>
+              <div class="cls-prog-track"><div class="cls-prog-fill" style="width:${pct}%;"></div></div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+
+      <div style="font-size:12.5px;font-weight:800;color:#0F172A;margin-bottom:6px;">Top 5 Prioritas Penagihan (Non-Pending)</div>
+      <div style="display:flex;flex-direction:column;gap:6px;">
+        ${topPriority.length ? topPriority.map((item) => `
+          <div class="pay-mini-row" style="justify-content:space-between;">
+            <div style="min-width:0;">
+              <strong style="font-size:12px;">${esc(item.st.full_name)}</strong>
+              <div class="item-meta" style="font-size:10.5px;"><code>${esc(item.st.nis)}</code> · ${item.count} tagihan · <strong class="text-danger">${rupiah(item.rem)}</strong></div>
+            </div>
+            <button class="btn btn-sm btn-success" data-fc-wa="${item.st.id}" style="padding:4px 9px;font-size:11px;flex-shrink:0;">Tagih WA</button>
+          </div>
+        `).join('') : '<div class="empty" style="padding:12px;">Semua tagihan sudah lunas atau menunggu Sachou!</div>'}
+      </div>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      const slider = el.querySelector('#fc-slider');
+      slider.oninput = () => {
+        const p = Number(slider.value) / 100;
+        const inflow = Math.round(totalRem * p);
+        const left = Math.max(0, totalRem - inflow);
+        el.querySelector('#fc-pct-badge').textContent = `${slider.value}% tertagih`;
+        el.querySelector('#fc-inflow').textContent = `+${rupiah(inflow)}`;
+        el.querySelector('#fc-left').textContent = rupiah(left);
+        el.querySelector('#fc-total').textContent = rupiah(totalPaid + inflow);
+      };
+      el.querySelectorAll('[data-fc-wa]').forEach((b) => {
+        b.onclick = () => {
+          const st = getStudent(Number(b.dataset.fcWa));
+          closeModal();
+          if (st) showWaBillingModal(st, null);
+        };
+      });
+    });
+  }
+
   function showMutationDetailModal(p) {
     if (!p) return;
     const st = getStudent(p.student_id);
@@ -1935,9 +2059,9 @@
           <span class="ba-circle">${svgIcon('fileText', 19)}</span>
           <span class="ba-lbl">Laporan</span>
         </button>
-        <button class="ba-circle-item" id="qa-qr">
-          <span class="ba-circle">${svgIcon('qr', 19)}</span>
-          <span class="ba-lbl">Scan QR</span>
+        <button class="ba-circle-item" id="qa-forecast">
+          <span class="ba-circle">${svgIcon('trendingUp', 19)}</span>
+          <span class="ba-lbl">Proyeksi</span>
         </button>
       </section>
 
@@ -2063,7 +2187,7 @@
     const qi = container.querySelector('#qa-import');
     if (qi) qi.onclick = showImportStudentsModal;
     container.querySelector('#qa-reports').onclick = () => { ui.tab = 'reports'; render(); };
-    container.querySelector('#qa-qr').onclick = showQrScannerModal;
+    container.querySelector('#qa-forecast').onclick = showAnalyticsForecastModal;
     const pc = container.querySelector('#card-pending');
     if (pc) pc.onclick = () => { ui.tab = 'verify'; render(); };
     container.querySelectorAll('[data-chart-pt]').forEach((g) => {
@@ -2962,7 +3086,7 @@
           <strong id="st-count" style="font-size:15px;">Data Siswa (0)</strong>
           <div class="btn-row">
             ${isSachou() ? `<button class="btn btn-sm btn-success" id="btn-sync-excel" title="Muat ulang data Excel">Excel</button>` : ''}
-            <button class="btn btn-sm btn-outline" id="btn-scan-qr-inline">Scan QR</button>
+            <button class="btn btn-sm btn-outline" id="btn-forecast-inline">Proyeksi</button>
             <button class="btn btn-sm btn-outline-primary" id="btn-import-students">Import</button>
             <button class="btn btn-sm btn-primary" id="btn-add-student">+ Tambah</button>
           </div>
@@ -3052,7 +3176,7 @@
     });
     container.querySelector('#btn-add-student').onclick = showAddStudentModal;
     container.querySelector('#btn-import-students').onclick = showImportStudentsModal;
-    container.querySelector('#btn-scan-qr-inline').onclick = showQrScannerModal;
+    container.querySelector('#btn-forecast-inline').onclick = showAnalyticsForecastModal;
     const syncBtn = container.querySelector('#btn-sync-excel');
     if (syncBtn) {
       syncBtn.onclick = () => {
