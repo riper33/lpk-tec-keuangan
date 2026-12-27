@@ -1714,6 +1714,34 @@
     `).join('');
   }
 
+  function buildMinusByClassHtml(mv) {
+    const byClass = new Map();
+    for (const r of mv.shortfall) {
+      const st = getStudent(r.student_id);
+      const cid = st?.class_id || 0;
+      const cname = r.class_name || 'Tanpa Kelas';
+      const cur = byClass.get(cid) || { class_id: cid, name: cname, count: 0, minus: 0 };
+      cur.count += 1;
+      cur.minus += Number(r.shortfall_amount || 0);
+      byClass.set(cid, cur);
+    }
+    const rows = [...byClass.values()].sort((a, b) => b.minus - a.minus).slice(0, 6);
+    if (!rows.length) return '<div class="empty" style="padding:14px;">Tidak ada kelas penyumbang minus bulan ini.</div>';
+    const maxMinus = Math.max(1, ...rows.map((x) => x.minus));
+    return rows.map((x) => {
+      const pct = Math.max(6, Math.round((x.minus / maxMinus) * 100));
+      return `
+        <button type="button" class="sensei-minus-row" data-minus-class="${x.class_id}">
+          <div class="smr-top">
+            <span class="smr-name"><strong>${esc(x.name)}</strong> <small class="text-muted">· ${x.count} tagihan</small></span>
+            <strong class="text-danger smr-amt">-${compactRupiah(x.minus)}</strong>
+          </div>
+          <div class="smr-track"><div class="smr-fill" style="width:${pct}%;"></div></div>
+        </button>
+      `;
+    }).join('');
+  }
+
   function showMutationDetailModal(p) {
     if (!p) return;
     const st = getStudent(p.student_id);
@@ -1856,6 +1884,19 @@
         </div>
       </section>
 
+      <section class="card">
+        <div class="chart-head">
+          <div>
+            <div class="chart-title">Penyumbang Minus per Kelas Sensei</div>
+            <div class="chart-sub">Klik kelas untuk membuka rincian siswa di Laporan Minus</div>
+          </div>
+          <span class="badge b-terlambat">${mv.shortfall.length} tagihan</span>
+        </div>
+        <div class="sensei-minus-list">
+          ${buildMinusByClassHtml(mv)}
+        </div>
+      </section>
+
       <section class="card" style="padding:0;overflow:hidden;">
         <div class="mut-card-head">
           <div class="item-head" style="margin-bottom:8px;align-items:center;">
@@ -1949,6 +1990,15 @@
       ui.mutSearch = e.target.value;
       drawMutList();
     };
+    container.querySelectorAll('[data-minus-class]').forEach((b) => {
+      b.onclick = () => {
+        const cid = Number(b.dataset.minusClass);
+        ui.reportFilter.class_id = cid ? String(cid) : '';
+        ui.tab = 'reports';
+        ui.reportTab = 'monthly-variance';
+        render();
+      };
+    });
   }
 
   // ===================== INPUT TRANSFER MANUAL (TANPA AKUN SISWA) =====================

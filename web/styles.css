@@ -1545,3 +1545,132 @@ body {
   align-items: center;
   justify-content: center;
 }
+
+/* Penyumbang Minus per Kelas Sensei */
+.sensei-minus-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sensei-minus-row {
+  border: 1px solid #F1F5F9;
+  background: #F8FAFC;
+  border-radius: 13px;
+  padding: 10px 12px;
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.sensei-minus-row:hover {
+  background: #FFF1F2;
+  border-color: #FECDD3;
+}
+.smr-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  margin-bottom: 6px;
+}
+.smr-name { color: #0F172A; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.smr-amt { font-size: 12.5px; flex-shrink: 0; }
+.smr-track {
+  height: 6px;
+  background: #E2E8F0;
+  border-radius: 999px;
+  overflow: hidden;
+}
+.smr-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #F59E0B 0%, #EF4444 100%);
+}
+
+/* Unified Clean Mobile Banking Polish Across All Menus */
+.section-title {
+  font-size: 13.5px;
+  font-weight: 800;
+  color: #0F172A;
+  letter-spacing: -0.1px;
+  margin: 14px 0 10px;
+}
+.tabs {
+  gap: 7px;
+  padding-bottom: 8px;
+}
+.tab-btn {
+  border-radius: 999px;
+  padding: 7px 14px;
+  font-size: 12px;
+  font-weight: 700;
+  border: 1px solid #E2E8F0;
+  background: #FFFFFF;
+  color: #475569;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);
+}
+.tab-btn.active {
+  background: #1E3A8A;
+  border-color: #1E3A8A;
+  color: #FFFFFF;
+  box-shadow: 0 4px 12px rgba(30, 58, 138, 0.22);
+}
+.field input, .field select, .field textarea {
+  border-radius: 12px;
+  border-color: #E2E8F0;
+  background: #F8FAFC;
+  font-size: 13px;
+}
+.field input:focus, .field select:focus, .field textarea:focus {
+  background: #FFFFFF;
+  border-color: #1E3A8A;
+}
+.btn {
+  border-radius: 12px;
+  font-weight: 700;
+}
+.btn-sm {
+  border-radius: 10px;
+}
+.badge {
+  border-radius: 999px;
+  font-weight: 700;
+  letter-spacing: 0.1px;
+}
+.verify-card {
+  border-radius: 18px;
+  border: 1px solid #E2E8F0;
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.04);
+}
+.verify-thumb {
+  border-radius: 12px;
+}
+.pay-mini-row {
+  border-radius: 11px;
+  border: 1px solid #F1F5F9;
+  background: #F8FAFC;
+  padding: 8px 10px;
+}
+.card-alert {
+  border-radius: 16px;
+  border: 1px solid #FDE68A;
+  background: #FFFBEB;
+}
+code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  color: #475569;
+  background: #F1F5F9;
+  padding: 1px 5px;
+  border-radius: 6px;
+}
+.modal-card {
+  border-radius: 22px;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.28);
+}
+.proof-meta {
+  border-radius: 14px;
+  background: #F8FAFC;
+  border: 1px solid #E2E8F0;
+}
