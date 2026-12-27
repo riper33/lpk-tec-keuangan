@@ -521,9 +521,11 @@
       'Content-Type': 'application/json',
       ...extra,
     };
-    // Publishable key baru (sb_publishable_...) cukup dikirim via header apikey.
-    // Legacy anon key berbentuk JWT (eyJ...) juga dikirim di Authorization Bearer.
-    if (anonKey && !anonKey.startsWith('sb_publishable_')) {
+    // Prioritaskan JWT resmi dari Supabase Auth jika user sudah login lewat Supabase Auth
+    if (session?.access_token) {
+      headers.Authorization = `Bearer ${session.access_token}`;
+    } else if (anonKey && !anonKey.startsWith('sb_publishable_')) {
+      // Fallback untuk legacy anon key JWT
       headers.Authorization = `Bearer ${anonKey}`;
     }
     return headers;
@@ -1400,6 +1402,43 @@
   }
 
   async function doLogin(login, pass) {
+    // 1) Utamakan login Supabase Auth (bcrypt/JWT resmi + RLS app_metadata.role)
+    if (isCloudEnabled()) {
+      try {
+        const { url, anonKey } = getCloudCfg();
+        const authRes = await fetch(`${url}/auth/v1/token?grant_type=password`, {
+          method: 'POST',
+          headers: { apikey: anonKey, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: login, password: pass }),
+        });
+        if (authRes.ok) {
+          const authData = await authRes.json();
+          const role = authData?.user?.app_metadata?.role;
+          if (authData?.access_token && ['sachou', 'admin'].includes(role)) {
+            const matched = db.users.find((u) => (u.email || '').toLowerCase() === login);
+            saveSession({
+              access_token: authData.access_token,
+              refresh_token: authData.refresh_token || null,
+              auth_provider: 'supabase',
+              user: {
+                id: matched?.id || authData.user.id,
+                name: matched?.name || (role === 'sachou' ? 'Sachou (Direktur LPK)' : 'Admin / Bendahara'),
+                email: authData.user.email,
+                role,
+              },
+            });
+            addAudit('auth.login', authData.user.email, `Login Supabase Auth berhasil (${role})`);
+            saveState();
+            ui.tab = 'home';
+            ui.studentDetailId = null;
+            render();
+            return;
+          }
+        }
+      } catch (_) {}
+    }
+
+    // 2) Fallback sementara sebelum akun Supabase Auth dibuat
     const user = db.users.find((u) => ((u.email || '').toLowerCase() === login || u.phone === login) && ['sachou', 'admin'].includes(u.role));
     if (!user) {
       toast('Email atau password salah.', 'error');
