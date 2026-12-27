@@ -829,7 +829,11 @@
     else localStorage.removeItem(CFG.storageKeySession);
   };
 
-  const isSachou = () => session?.user?.role === 'sachou';
+  const isSachou = () => {
+    if (!session?.user || session.user.role !== 'sachou') return false;
+    const record = Array.isArray(db.users) ? db.users.find((u) => u.id === session.user.id) : null;
+    return record ? record.role === 'sachou' : false;
+  };
   const requireSachou = (actionLabel) => {
     if (!isSachou()) {
       toast(`Akses dibatasi: "${actionLabel}" hanya dapat dilakukan oleh SACHOU.`, 'error');
@@ -2471,7 +2475,16 @@
           render();
         };
 
-        if (f && f.size <= 2 * 1024 * 1024) {
+        const allowedTypes = new Set(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']);
+        if (f) {
+          if (!allowedTypes.has(f.type)) {
+            toast('Format file bukti tidak diizinkan. Gunakan JPG, PNG, WebP, atau PDF.', 'error');
+            return;
+          }
+          if (f.size > 2 * 1024 * 1024) {
+            toast('Ukuran file bukti maksimal 2 MB.', 'error');
+            return;
+          }
           const reader = new FileReader();
           reader.onload = () => finalize(reader.result);
           reader.onerror = () => finalize(null);
@@ -4131,7 +4144,10 @@
               ? `<div class="qr-frame"><canvas id="gw-qr"></canvas></div><div><button class="btn btn-sm btn-outline" id="gw-dl">⬇ Unduh Gambar QR (Kirim ke WA Siswa)</button></div>`
               : `<div class="card"><strong>${esc(bank.toUpperCase())} VA</strong><div style="font-size:20px;font-weight:800;margin:6px 0;">${esc(p.va_number)}</div></div>`
             }
-            <div style="margin-top:12px;"><button class="btn btn-success btn-block" id="gw-sim">⚡ Simulasikan Webhook Lunas Otomatis</button></div>
+            ${CFG.environment !== 'production' && isSachou()
+              ? `<div style="margin-top:12px;"><button class="btn btn-success btn-block" id="gw-sim">⚡ Simulasikan Webhook Lunas Otomatis (Sandbox)</button></div>`
+              : `<div class="card" style="margin-top:12px;background:#EFF6FF;border-color:#BFDBFE;padding:9px 12px;font-size:11.5px;color:#1E3A8A;">🔒 <strong>Mode Keamanan Produksi:</strong> Simulasi pelunasan dinonaktifkan. Status berubah <strong>Lunas</strong> hanya melalui webhook resmi server DOKU yang terverifikasi signature HMAC-SHA256.</div>`
+            }
           </div>
         `, (m2) => {
           m2.querySelector('[data-close]').onclick = () => { closeModal(); render(); };
@@ -4142,13 +4158,16 @@
               const a = document.createElement('a'); a.href = c.toDataURL('image/png'); a.download = `qris-${orderId}.png`; a.click();
             };
           }
-          m2.querySelector('#gw-sim').onclick = () => {
-            p.status = 'paid'; p.paid_at = new Date().toISOString(); p.verified_by = 'Otomatis (DOKU Webhook)';
-            p.receipt_number = `KWT/LPK/2026/12/${String(p.id).padStart(5, '0')}`; p.verification_code = uuid();
-            syncInvoice(inv);
-            addAudit('payment.webhook_paid', p.payment_number, `Settlement otomatis ${rupiah(amt)}`);
-            saveState(); closeModal(); toast('Webhook lunas diterima!', 'success'); render();
-          };
+          const simBtn = m2.querySelector('#gw-sim');
+          if (simBtn && CFG.environment !== 'production' && isSachou()) {
+            simBtn.onclick = () => {
+              p.status = 'paid'; p.paid_at = new Date().toISOString(); p.verified_by = 'Otomatis (DOKU Webhook Sandbox)';
+              p.receipt_number = `KWT/LPK/2026/12/${String(p.id).padStart(5, '0')}`; p.verification_code = uuid();
+              syncInvoice(inv);
+              addAudit('payment.webhook_paid', p.payment_number, `Settlement sandbox ${rupiah(amt)}`);
+              saveState(); closeModal(); toast('Webhook sandbox lunas diterima!', 'success'); render();
+            };
+          }
         });
       };
     });
