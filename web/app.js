@@ -1578,6 +1578,27 @@
     return `${sign}${Math.round(abs)}`;
   }
 
+  function svgIcon(name, size = 18) {
+    const attr = `width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"`;
+    const paths = {
+      home: '<path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/>',
+      users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+      checkSquare: '<rect x="3" y="3" width="18" height="18" rx="4"/><path d="M8.5 12.5l2.5 2.5 5-5.5"/>',
+      fileText: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8"/><path d="M8 17h6"/>',
+      shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/>',
+      shieldAlert: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M12 8v4"/><path d="M12 16h.01"/>',
+      eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>',
+      eyeOff: '<path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a18.5 18.5 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c6.5 0 10 7 10 7a18.5 18.5 0 0 1-2.16 3.19"/><path d="M1 1l22 22"/>',
+      plus: '<path d="M12 5v14"/><path d="M5 12h14"/>',
+      upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5"/><path d="M12 3v12"/>',
+      qr: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3z"/><path d="M17 17h4v4h-4z"/><path d="M21 14v.01"/>',
+      search: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/>',
+      zap: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+      key: '<path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/>',
+    };
+    return `<svg ${attr}>${paths[name] || ''}</svg>`;
+  }
+
   function buildMonthlyTrendSvg(activeMonth) {
     const months = [];
     for (let d = -5; d <= 0; d++) months.push(shiftMonth(activeMonth, d));
@@ -1587,91 +1608,82 @@
         .reduce((a, p) => a + Number(p.net_amount ?? p.gross_amount ?? 0), 0);
       const label = new Date(Number(m.slice(0, 4)), Number(m.slice(5, 7)) - 1, 1)
         .toLocaleDateString('id-ID', { month: 'short' });
-      return { month: m, label, value: cashNet };
+      return { month: m, label, value: cashNet, jt: Math.round(cashNet / 1e6) };
     });
-    const maxVal = Math.max(1, ...series.map((s) => s.value));
-    const W = 380, H = 165, padTop = 26, padBot = 28, padX = 16;
-    const chartH = H - padTop - padBot;
-    const slotW = (W - padX * 2) / series.length;
-    const barW = Math.min(34, slotW * 0.56);
+    const maxVal = Math.max(100, ...series.map((s) => s.jt)) * 1.15;
+    const W = 320, H = 128, padX = 24, padTop = 18, padBot = 24;
+    const pts = series.map((s, i) => {
+      const x = padX + (i * (W - padX * 2)) / (series.length - 1);
+      const ratio = s.jt / maxVal;
+      const y = padTop + (1 - ratio) * (H - padTop - padBot);
+      return { ...s, x, y };
+    });
+    const linePath = pts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
+    const areaPath = `${linePath} L ${pts[pts.length - 1].x.toFixed(1)} ${H - padBot} L ${pts[0].x.toFixed(1)} ${H - padBot} Z`;
+    const activeIdx = Math.min(pts.length - 1, Math.max(0, Number(ui.chartActiveIdx ?? pts.length - 1)));
 
-    const gridLines = [0, 0.5, 1].map((t) => {
-      const y = padTop + chartH * (1 - t);
-      return `<line x1="${padX}" y1="${y}" x2="${W - padX}" y2="${y}" stroke="#E2E8F0" stroke-dasharray="3 3" stroke-width="1"/>`;
-    }).join('');
-
-    const bars = series.map((s, i) => {
-      const h = s.value > 0 ? Math.max(8, (s.value / maxVal) * chartH) : 4;
-      const x = padX + i * slotW + (slotW - barW) / 2;
-      const y = padTop + chartH - h;
-      const isCur = s.month === activeMonth;
-      const fill = isCur ? 'url(#barGradActive)' : (s.value > 0 ? '#93C5FD' : '#E2E8F0');
-      const valText = s.value > 0 ? compactRupiah(s.value) : '0';
-      return `
-        <g>
-          <rect x="${x}" y="${y}" width="${barW}" height="${h}" rx="7" fill="${fill}"/>
-          <text x="${x + barW / 2}" y="${y - 6}" text-anchor="middle" font-size="9.5" font-weight="${isCur ? '800' : '600'}" fill="${isCur ? '#1E3A8A' : '#64748B'}">${valText}</text>
-          <text x="${x + barW / 2}" y="${H - 9}" text-anchor="middle" font-size="10.5" font-weight="${isCur ? '800' : '600'}" fill="${isCur ? '#0F172A' : '#64748B'}">${s.label}</text>
-        </g>
-      `;
-    }).join('');
-
-    return `
-      <svg class="bar-chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Grafik Arus Kas 6 Bulan">
-        <defs>
-          <linearGradient id="barGradActive" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="#0EA5E9"/>
-            <stop offset="100%" stop-color="#1E3A8A"/>
-          </linearGradient>
-        </defs>
-        ${gridLines}
-        ${bars}
-      </svg>
-    `;
+    return {
+      activePoint: pts[activeIdx],
+      svg: `
+        <svg class="bar-chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Grafik tren arus kas 6 bulan">
+          <defs>
+            <linearGradient id="lpkAreaGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#1E3A8A" stop-opacity="0.26"/>
+              <stop offset="100%" stop-color="#1E3A8A" stop-opacity="0.02"/>
+            </linearGradient>
+          </defs>
+          <line x1="${padX}" y1="${H - padBot}" x2="${W - padX}" y2="${H - padBot}" stroke="#E2E8F0" stroke-width="1"/>
+          <path d="${areaPath}" fill="url(#lpkAreaGrad)"/>
+          <path d="${linePath}" fill="none" stroke="#1E3A8A" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+          ${pts.map((p, idx) => `
+            <g data-chart-pt="${idx}" style="cursor:pointer;">
+              <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${activeIdx === idx ? 5 : 3.5}"
+                fill="${activeIdx === idx ? '#1E3A8A' : '#FFFFFF'}" stroke="#1E3A8A" stroke-width="2"/>
+              <text x="${p.x.toFixed(1)}" y="${H - 7}" text-anchor="middle" font-size="10"
+                fill="${activeIdx === idx ? '#1E3A8A' : '#64748B'}" font-weight="${activeIdx === idx ? '700' : '500'}">${p.label}</text>
+            </g>
+          `).join('')}
+        </svg>
+      `,
+    };
   }
 
-  function buildTargetDonutHtml(mv, pendingCount) {
-    const target = Math.max(1, Number(mv.target || 0));
-    const paid = Math.min(target, Math.max(0, Number(mv.realized || 0)));
-    const minus = Math.max(0, target - paid);
-    const pct = Math.min(100, Math.max(0, Number(mv.pct || 0)));
-    const r = 52, cx = 69, cy = 69;
-    const circ = 2 * Math.PI * r;
-    const paidLen = (paid / target) * circ;
-    const minusLen = (minus / target) * circ;
+  function buildTargetDonutHtml() {
+    const activeInvs = db.invoices.filter((i) => i.status !== 'batal');
+    const total = Math.max(1, activeInvs.length);
+    const lunas = activeInvs.filter((i) => i.status === 'lunas').length;
+    const sebagian = activeInvs.filter((i) => i.status === 'sebagian').length;
+    const menunggu = Math.max(0, total - lunas - sebagian);
+    const pL = (lunas / total) * 100;
+    const pS = (sebagian / total) * 100;
+    const pM = (menunggu / total) * 100;
 
     return `
-      <div class="donut-wrap">
-        <div class="donut-svg-box">
-          <svg viewBox="0 0 138 138" width="138" height="138">
-            <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#F1F5F9" stroke-width="15"/>
-            <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#EF4444" stroke-width="15"
-              stroke-dasharray="${minusLen} ${circ}" stroke-dashoffset="${-paidLen}"
-              transform="rotate(-90 ${cx} ${cy})" opacity="0.88"/>
-            <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#10B981" stroke-width="15"
-              stroke-linecap="round" stroke-dasharray="${paidLen} ${circ}"
-              transform="rotate(-90 ${cx} ${cy})"/>
+      <div class="donut-wrap-clean">
+        <div class="donut-svg-sm">
+          <svg viewBox="0 0 36 36" width="96" height="96" style="transform:rotate(-90deg);">
+            <circle cx="18" cy="18" r="15.5" fill="none" stroke="#E2E8F0" stroke-width="4.2"/>
+            <circle cx="18" cy="18" r="15.5" fill="none" stroke="#1E3A8A" stroke-width="4.2" stroke-dasharray="${pL.toFixed(1)} 100"/>
+            <circle cx="18" cy="18" r="15.5" fill="none" stroke="#F59E0B" stroke-width="4.2" stroke-dasharray="${pS.toFixed(1)} 100" stroke-dashoffset="${(-pL).toFixed(1)}"/>
+            <circle cx="18" cy="18" r="15.5" fill="none" stroke="#EF4444" stroke-width="4.2" stroke-dasharray="${pM.toFixed(1)} 100" stroke-dashoffset="${(-(pL + pS)).toFixed(1)}"/>
           </svg>
-          <div class="donut-center">
-            <strong>${pct.toFixed(1)}%</strong>
-            <span>Tercapai</span>
+          <div class="donut-center-sm">
+            <strong>${pL.toFixed(1).replace('.', ',')}%</strong>
+            <span>Lunas</span>
           </div>
         </div>
         <div class="donut-legend">
           <div class="legend-row">
-            <span class="legend-left"><span class="legend-dot" style="background:#10B981;"></span>Terbayar</span>
-            <strong class="text-success">${compactRupiah(mv.realized)}</strong>
+            <span class="legend-left"><span class="legend-dot" style="background:#1E3A8A;"></span>Lunas</span>
+            <strong>${pL.toFixed(1).replace('.', ',')}%</strong>
           </div>
           <div class="legend-row">
-            <span class="legend-left"><span class="legend-dot" style="background:#EF4444;"></span>Sisa / Minus</span>
-            <strong class="text-danger">${compactRupiah(minus)}</strong>
+            <span class="legend-left"><span class="legend-dot" style="background:#F59E0B;"></span>Sebagian</span>
+            <strong>${pS.toFixed(1).replace('.', ',')}%</strong>
           </div>
           <div class="legend-row">
-            <span class="legend-left"><span class="legend-dot" style="background:#3B82F6;"></span>Pending Sachou</span>
-            <strong class="text-primary">${pendingCount} bukti</strong>
-          </div>
-          <div style="border-top:1px solid #E2E8F0;padding-top:7px;font-size:11px;color:#64748B;">
-            Total Target: <strong style="color:#0F172A;">${rupiah(mv.target)}</strong>
+            <span class="legend-left"><span class="legend-dot" style="background:#EF4444;"></span>Belum / Pending</span>
+            <strong>${pM.toFixed(1).replace('.', ',')}%</strong>
           </div>
         </div>
       </div>
@@ -1702,23 +1714,60 @@
     `).join('');
   }
 
+  function showMutationDetailModal(p) {
+    if (!p) return;
+    const st = getStudent(p.student_id);
+    const inv = db.invoices.find((i) => i.id === p.invoice_id);
+    openModal(`
+      <div class="modal-header">
+        <h3>Detail Kuitansi</h3>
+        <button class="btn btn-sm btn-outline" data-close>Tutup</button>
+      </div>
+      <div class="proof-meta" style="margin-bottom:12px;">
+        <div class="kv-row"><span>ID Transaksi</span><code>${esc(p.payment_number || '-')}</code></div>
+        <div class="kv-row"><span>Nama Siswa</span><strong>${esc(st?.full_name || '-')}</strong></div>
+        <div class="kv-row"><span>Tagihan</span><strong>${esc(inv?.stage_label || '-')}</strong></div>
+        <div class="kv-row"><span>Metode</span><strong>${esc(p.sender_bank_or_wallet || p.method.toUpperCase())}</strong></div>
+        <div class="kv-row"><span>Keterangan</span><strong>${esc(p.notes || '-')}</strong></div>
+        <div class="kv-row"><span>Status</span>${badge(p.status)}</div>
+        <div class="kv-row" style="border-top:1px solid #E2E8F0;padding-top:8px;margin-top:4px;">
+          <span>Nominal</span><strong class="text-success" style="font-size:15px;">${rupiah(p.net_amount ?? p.gross_amount)}</strong>
+        </div>
+      </div>
+      ${p.status === 'paid'
+        ? `<button class="btn btn-primary btn-block" id="md-dl-pdf">Unduh Kuitansi PDF</button>`
+        : `<button class="btn btn-outline-primary btn-block" id="md-go-verify">Buka di Verifikasi Manual</button>`}
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      const dl = el.querySelector('#md-dl-pdf');
+      if (dl) dl.onclick = () => { closeModal(); printReceipt(p); };
+      const gv = el.querySelector('#md-go-verify');
+      if (gv) gv.onclick = () => { closeModal(); ui.tab = 'verify'; render(); };
+    });
+  }
+
   function renderHome(container) {
     const mv = calcMonthlyVariance(ui.month);
-    const today = new Date().toISOString().slice(0, 10);
-    const paidToday = db.payments.filter((p) => p.status === 'paid' && (p.paid_at || '').startsWith(today));
-    const todayNet = paidToday.reduce((a, p) => a + p.net_amount, 0);
     const pendingManual = db.payments.filter((p) => p.method === 'manual_transfer' && p.status === 'pending').length;
-    const overdueCount = db.invoices.filter((i) => ['terlambat', 'sebagian'].includes(i.status)).length;
-    const jobCount = db.students.filter((s) => s.status === 'dapat_job').length;
-    const integrity = verifyAuditChain();
-    const isMinus = mv.variance < 0;
-    const pct = Math.min(100, Math.max(0, mv.pct));
     const hideAmt = ui.hideBalance === true;
-    const mask = (str) => hideAmt ? '••••••••' : str;
+    const mask = (str) => hideAmt ? 'Rp •••.•••.•••' : str;
+    const trend = buildMonthlyTrendSvg(ui.month);
+    const mutFilter = ui.mutFilter || 'Semua';
+    const mutSearch = (ui.mutSearch || '').trim().toLowerCase();
 
-    const recentTx = [...db.payments]
+    const mutList = [...db.payments]
       .sort((a, b) => Number(b.id || 0) - Number(a.id || 0))
-      .slice(0, 5);
+      .filter((p) => {
+        if (mutFilter === 'Masuk' && p.status !== 'paid') return false;
+        if (mutFilter === 'Pending' && p.status !== 'pending') return false;
+        if (mutSearch) {
+          const st = getStudent(p.student_id);
+          const hay = `${st?.full_name || ''} ${st?.nis || ''} ${p.payment_number || ''} ${p.sender_bank_or_wallet || ''}`.toLowerCase();
+          if (!hay.includes(mutSearch)) return false;
+        }
+        return true;
+      })
+      .slice(0, 8);
 
     container.innerHTML = `
       <div class="month-pill-bar">
@@ -1727,157 +1776,149 @@
         <button class="month-nav-btn" id="m-next">Berikutnya ›</button>
       </div>
 
-      <div class="bank-hero">
+      <section class="bank-hero-clean">
         <div class="bank-hero-top">
-          <span class="bank-hero-label">Saldo Kas Masuk Bersih · ${esc(ui.month)}</span>
-          <button class="bank-eye-btn" id="btn-toggle-eye">${hideAmt ? '👁 Tampilkan' : '🙈 Sembunyikan'}</button>
+          <span class="bank-hero-label">Saldo Cash-In (Net) • ${esc(monthLabel(ui.month))}</span>
+          <button class="bank-eye-btn" id="btn-toggle-eye">${svgIcon(hideAmt ? 'eye' : 'eyeOff', 13)} ${hideAmt ? 'Show' : 'Hide'}</button>
         </div>
         <div class="bank-hero-amount">${mask(rupiah(mv.cashNet))}</div>
-        <div class="bank-hero-meta">
-          <span class="bank-pill ${isMinus ? 'minus' : ''}">${isMinus ? '▼' : '▲'} ${pct.toFixed(1)}% dari target</span>
-          <span>Hari ini: <strong>${mask(rupiah(todayNet))}</strong> (${paidToday.length} trx)</span>
+        <div class="bank-hero-grid3">
+          <div>
+            <div class="bh-lbl">Target ${isSachou() ? `<button class="bh-edit-link" data-edit-monthly-target>Edit</button>` : ''}</div>
+            <div class="bh-val">${hideAmt ? '•••' : rupiah(mv.target)}</div>
+          </div>
+          <div>
+            <div class="bh-lbl">Realisasi</div>
+            <div class="bh-val" style="color:#6EE7B7;">${hideAmt ? '•••' : rupiah(mv.realized)}</div>
+          </div>
+          <div style="text-align:right;">
+            <div class="bh-lbl">Selisih Minus</div>
+            <div class="bh-val" style="color:${mv.variance < 0 ? '#FDA4AF' : '#6EE7B7'};">${hideAmt ? '•••' : signedRupiah(mv.variance)}</div>
+          </div>
         </div>
-        <div class="bank-hero-track">
-          <div class="bank-hero-fill" style="width:${pct}%;"></div>
-        </div>
-        <div class="bank-hero-foot">
-          <span>Target: <strong>${mask(rupiah(mv.target))}</strong> ${isSachou() ? `<button class="bank-eye-btn" data-edit-monthly-target style="margin-left:4px;padding:2px 8px;">✏️ Edit</button>` : ''}</span>
-          <span>${isMinus ? 'Minus' : 'Surplus'}: <strong style="color:${isMinus ? '#FECACA' : '#A7F3D0'};">${mask(signedRupiah(mv.variance))}</strong></span>
-        </div>
-      </div>
+      </section>
 
-      <div class="bank-actions">
-        <button class="bank-act-btn" id="qa-input-manual">
-          <span class="bank-act-ico blue">＋</span>
-          <span class="bank-act-lbl">Input<br/>Manual</span>
+      <section class="bank-actions-clean">
+        <button class="ba-circle-item" id="qa-input-manual">
+          <span class="ba-circle primary">${svgIcon('plus', 20)}</span>
+          <span class="ba-lbl">Transfer</span>
         </button>
         ${isSachou() ? `
-          <button class="bank-act-btn" id="qa-batch-paid">
-            <span class="bank-act-ico green">⚡</span>
-            <span class="bank-act-lbl">Pelunasan<br/>Masal</span>
+          <button class="ba-circle-item" id="qa-batch-paid">
+            <span class="ba-circle">${svgIcon('zap', 19)}</span>
+            <span class="ba-lbl">Pelunasan</span>
           </button>
         ` : `
-          <button class="bank-act-btn" id="qa-import">
-            <span class="bank-act-ico green">📥</span>
-            <span class="bank-act-lbl">Import<br/>Siswa</span>
+          <button class="ba-circle-item" id="qa-import">
+            <span class="ba-circle">${svgIcon('upload', 19)}</span>
+            <span class="ba-lbl">Import</span>
           </button>
         `}
-        <button class="bank-act-btn" id="qa-students">
-          <span class="bank-act-ico amber">👥</span>
-          <span class="bank-act-lbl">Data<br/>Siswa</span>
+        <button class="ba-circle-item" id="qa-reports">
+          <span class="ba-circle">${svgIcon('fileText', 19)}</span>
+          <span class="ba-lbl">Laporan</span>
         </button>
-        <button class="bank-act-btn" id="qa-reports">
-          <span class="bank-act-ico indigo">📑</span>
-          <span class="bank-act-lbl">Laporan<br/>PDF/XLS</span>
+        <button class="ba-circle-item" id="qa-qr">
+          <span class="ba-circle">${svgIcon('qr', 19)}</span>
+          <span class="ba-lbl">Scan QR</span>
         </button>
-      </div>
+      </section>
 
       ${pendingManual > 0 ? `
-        <div class="card card-alert" id="card-pending">
-          <div class="item-head">
-            <strong>⏳ ${pendingManual} Bukti Transfer Menunggu Persetujuan Sachou</strong>
-            <span class="badge b-pending">${isSachou() ? 'Approve Sekarang →' : 'Lihat Status →'}</span>
+        <div class="card card-alert" id="card-pending" style="padding:11px 14px;">
+          <div class="item-head" style="margin:0;align-items:center;">
+            <strong style="font-size:12.5px;">${pendingManual} bukti transfer menunggu persetujuan Sachou</strong>
+            <span class="badge b-pending">${isSachou() ? 'Cek →' : 'Lihat →'}</span>
           </div>
-          <div class="item-meta">Transfer manual yang diinput Admin baru sah menjadi lunas setelah dicek & disetujui Sachou.</div>
         </div>
       ` : ''}
 
-      <div class="charts-grid">
+      <section class="charts-grid">
         <div class="card">
           <div class="chart-head">
             <div>
               <div class="chart-title">Tren Arus Kas 6 Bulan</div>
-              <div class="chart-sub">Total pembayaran lunas (net) per bulan</div>
+              <div class="chart-sub">Realisasi bulanan (dalam Juta Rp)</div>
             </div>
-            <span class="badge b-lunas">Live</span>
+            <span class="chart-pill-val" id="trend-active-pill">${esc(trend.activePoint.label)}: Rp${trend.activePoint.jt}jt</span>
           </div>
-          ${buildMonthlyTrendSvg(ui.month)}
+          ${trend.svg}
         </div>
         <div class="card">
           <div class="chart-head">
             <div>
-              <div class="chart-title">Rasio Target Bulan Ini</div>
-              <div class="chart-sub">Realisasi vs sisa / minus</div>
+              <div class="chart-title">Status Tagihan</div>
+              <div class="chart-sub">Komposisi seluruh tagihan aktif</div>
             </div>
-            <button class="btn btn-sm btn-outline-danger" id="btn-see-minus" style="padding:4px 8px;font-size:11px;">Lihat Minus →</button>
+            <button class="btn btn-sm btn-outline-danger" id="btn-see-minus" style="padding:3px 8px;font-size:10.5px;">Minus →</button>
           </div>
-          ${buildTargetDonutHtml(mv, pendingManual)}
+          ${buildTargetDonutHtml()}
         </div>
-      </div>
+      </section>
 
-      <div class="charts-grid">
-        <div class="card">
-          <div class="chart-head">
-            <div>
-              <div class="chart-title">Progress Pembayaran per Kelas</div>
-              <div class="chart-sub">Top 5 kelas berdasarkan total target</div>
+      <section class="card" style="padding:0;overflow:hidden;">
+        <div class="mut-card-head">
+          <div class="item-head" style="margin-bottom:8px;align-items:center;">
+            <div class="chart-title">Mutasi Terbaru</div>
+            <div class="seg-group">
+              ${['Semua', 'Masuk', 'Pending'].map((f) => `<button class="seg-btn ${mutFilter === f ? 'active' : ''}" data-mf="${f}">${f}</button>`).join('')}
             </div>
-            <span class="badge b-belum_bayar">${db.students.length} siswa · ${jobCount} job</span>
           </div>
-          ${buildClassProgressHtml()}
-        </div>
-
-        <div class="card">
-          <div class="chart-head">
-            <div>
-              <div class="chart-title">Mutasi Terakhir</div>
-              <div class="chart-sub">5 aktivitas pembayaran terbaru</div>
-            </div>
-            <span class="badge ${integrity.valid ? 'b-lunas' : 'b-terlambat'}">${integrity.valid ? '✓ Audit Valid' : '⚠ Hash Rusak'}</span>
+          <div class="search-icon-wrap">
+            <span class="search-ico">${svgIcon('search', 14)}</span>
+            <input id="mut-search-input" type="search" value="${esc(ui.mutSearch || '')}" placeholder="Cari nama, kode TEC-xxx, atau ID..."/>
           </div>
-          ${recentTx.length ? recentTx.map((p) => {
-            const st = getStudent(p.student_id);
-            const isPend = p.status === 'pending';
-            return `
-              <div class="mut-row">
-                <div class="mut-ico ${isPend ? 'pending' : ''}">${isPend ? '⏳' : '↓'}</div>
-                <div class="mut-body">
-                  <div class="mut-name">${esc(st?.full_name || 'Siswa')}</div>
-                  <div class="mut-meta">${esc(p.sender_bank_or_wallet || p.method.toUpperCase())} · ${fmtDate(p.paid_at || p.transfer_date)}</div>
-                </div>
-                <div class="mut-amt ${isPend ? 'pending' : ''}">
-                  <strong>${isPend ? '' : '+'}${mask(rupiah(p.net_amount ?? p.gross_amount))}</strong>
-                  <small>${isPend ? 'Pending' : 'Lunas'}</small>
-                </div>
-              </div>
-            `;
-          }).join('') : '<div class="empty">Belum ada mutasi transaksi.</div>'}
         </div>
-      </div>
-
-      ${isSachou() && window.LPK_TEC_EXCEL_DATA && db.excel_version !== window.LPK_TEC_EXCEL_DATA.version ? `
-        <div class="card card-alert" id="card-sync-excel">
-          <div class="item-head">
-            <strong>📊 Data Excel & Kelas Absensi Des 2026 Tersedia</strong>
-            <span class="badge b-lunas">Muat Sekarang →</span>
-          </div>
-          <div class="item-meta">Klik untuk memuat data Excel terbaru dan pembagian kelas (Singgih, Rowi, Khaerul, Esti Sensei).</div>
-        </div>
-      ` : ''}
-
-      <div class="kpi-grid-4">
-        <div class="card kpi-card-accent">
-          <div class="kpi-label">Siswa Aktif</div>
-          <div class="kpi-value text-primary">${db.students.length}</div>
-          <div class="kpi-sub">${jobCount} sudah dapat job</div>
-        </div>
-        <div class="card kpi-card-accent red">
-          <div class="kpi-label">Tagihan Belum Lunas</div>
-          <div class="kpi-value text-danger">${overdueCount}</div>
-          <div class="kpi-sub">${mv.shortfall.length} masuk minus bulan ini</div>
-        </div>
-        <div class="card kpi-card-accent green">
-          <div class="kpi-label">Fee MDR / VA DOKU</div>
-          <div class="kpi-value text-muted">${mask(rupiah(mv.feeTotal))}</div>
-          <div class="kpi-sub">Total potongan gateway</div>
-        </div>
-        <div class="card kpi-card-accent amber">
-          <div class="kpi-label">Status Sinkronisasi</div>
-          <div class="kpi-value" style="font-size:15px;">${isCloudEnabled() && cloud.status === 'synced' ? '🟢 Online' : '🟡 Syncing'}</div>
-          <div class="kpi-sub">${isCloudEnabled() ? 'Auto-sync Supabase aktif' : 'Mode lokal browser'}</div>
-        </div>
-      </div>
+        <div id="mut-list-wrap" class="mut-list-clean"></div>
+      </section>
     `;
+
+    const drawMutList = () => {
+      const q = (ui.mutSearch || '').trim().toLowerCase();
+      const mf = ui.mutFilter || 'Semua';
+      const rows = [...db.payments]
+        .sort((a, b) => Number(b.id || 0) - Number(a.id || 0))
+        .filter((p) => {
+          if (mf === 'Masuk' && p.status !== 'paid') return false;
+          if (mf === 'Pending' && p.status !== 'pending') return false;
+          if (q) {
+            const st = getStudent(p.student_id);
+            const hay = `${st?.full_name || ''} ${st?.nis || ''} ${p.payment_number || ''} ${p.sender_bank_or_wallet || ''}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        })
+        .slice(0, 10);
+
+      const wrap = container.querySelector('#mut-list-wrap');
+      if (!rows.length) {
+        wrap.innerHTML = '<div class="empty" style="padding:20px;">Tidak ada mutasi yang cocok.</div>';
+        return;
+      }
+      wrap.innerHTML = rows.map((p) => {
+        const st = getStudent(p.student_id);
+        const isPaid = p.status === 'paid';
+        return `
+          <button type="button" class="mut-item-btn" data-mut-id="${p.id}">
+            <div style="min-width:0;text-align:left;">
+              <div class="mut-name">${esc(st?.full_name || 'Siswa')}</div>
+              <div class="mut-meta">
+                <code>${esc(st?.nis || '-')}</code> · ${esc(p.sender_bank_or_wallet || p.method.toUpperCase())}
+                <span class="badge ${isPaid ? 'b-lunas' : 'b-sebagian'}" style="font-size:9px;padding:1px 6px;margin-left:3px;">${isPaid ? 'Lunas' : 'Pending'}</span>
+              </div>
+            </div>
+            <div class="mut-amt ${isPaid ? '' : 'pending'}">
+              <strong>${isPaid ? '+' : ''}${mask(rupiah(p.net_amount ?? p.gross_amount))}</strong>
+              <small>${fmtDate(p.paid_at || p.transfer_date)}</small>
+            </div>
+          </button>
+        `;
+      }).join('');
+      wrap.querySelectorAll('[data-mut-id]').forEach((b) => {
+        b.onclick = () => showMutationDetailModal(db.payments.find((x) => x.id === Number(b.dataset.mutId)));
+      });
+    };
+    drawMutList();
 
     container.querySelector('#m-prev').onclick = () => { ui.month = shiftMonth(ui.month, -1); render(); };
     container.querySelector('#m-next').onclick = () => { ui.month = shiftMonth(ui.month, 1); render(); };
@@ -1891,18 +1932,23 @@
     const qi = container.querySelector('#qa-import');
     if (qi) qi.onclick = showImportStudentsModal;
     container.querySelector('#qa-reports').onclick = () => { ui.tab = 'reports'; render(); };
-    container.querySelector('#qa-students').onclick = () => { ui.tab = 'students'; render(); };
+    container.querySelector('#qa-qr').onclick = showQrScannerModal;
     const pc = container.querySelector('#card-pending');
     if (pc) pc.onclick = () => { ui.tab = 'verify'; render(); };
-    const se = container.querySelector('#card-sync-excel');
-    if (se) {
-      se.onclick = () => {
-        if (!confirm('Muat seluruh data Excel LPK Tokyo? Data lokal lama di browser ini akan digantikan oleh data Excel.')) return;
-        const r = loadTecExcelIntoDb(true);
-        toast(`Berhasil memuat ${r.students} siswa & ${r.payments} pembayaran (${rupiah(r.totalPaid)})!`, 'success');
-        render();
+    container.querySelectorAll('[data-chart-pt]').forEach((g) => {
+      g.onclick = () => { ui.chartActiveIdx = Number(g.dataset.chartPt); renderHome(container); };
+    });
+    container.querySelectorAll('[data-mf]').forEach((b) => {
+      b.onclick = () => {
+        ui.mutFilter = b.dataset.mf;
+        container.querySelectorAll('[data-mf]').forEach((x) => x.classList.toggle('active', x === b));
+        drawMutList();
       };
-    }
+    });
+    container.querySelector('#mut-search-input').oninput = (e) => {
+      ui.mutSearch = e.target.value;
+      drawMutList();
+    };
   }
 
   // ===================== INPUT TRANSFER MANUAL (TANPA AKUN SISWA) =====================
@@ -4043,12 +4089,13 @@
     saveUiState();
 
     const pendingVerify = db.payments.filter((p) => p.method === 'manual_transfer' && p.status === 'pending').length;
+    const integrity = verifyAuditChain();
     const app = document.getElementById('app');
 
     const pageTitles = {
-      home: ['Dashboard Keuangan', 'Ringkasan harian, target vs realisasi (minus), dan kontrol internal'],
-      students: ['Data Siswa & Tagihan', 'Kelola siswa, import CSV/Excel, dan data penempatan Jepang'],
-      verify: ['Verifikasi Transfer Manual', 'Alur bukti transfer siswa & persetujuan Sachou'],
+      home: ['LPK TEC - Keuangan', 'Dashboard arus kas & pembayaran siswa'],
+      students: ['Data Siswa & Tagihan', 'Kelola siswa, import CSV/Excel, dan penempatan Jepang'],
+      verify: ['Verifikasi Transfer Manual', 'Antrian bukti transfer siswa & persetujuan Sachou'],
       reports: ['Laporan Keuangan', 'Unduh PDF resmi & Excel rapi dengan tanda tangan'],
       audit: ['Audit Log Anti-Manipulasi', 'Riwayat aktivitas permanen berantai hash'],
     };
@@ -4059,14 +4106,24 @@
         <header class="topbar">
           <div class="topbar-title">
             <h1>${esc(pTitle)} <span class="mode-pill ${isSachou() ? '' : 'demo'}">${esc(roleLabel(session.user.role))}</span></h1>
-            <small>${esc(pSub)}</small>
+            <small>${isCloudEnabled() && cloud.status === 'synced' ? '<span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:6px;height:6px;border-radius:50%;background:#10B981;display:inline-block;"></span>DB Online</span> • ' : ''}${esc(pSub)}</small>
           </div>
           <div class="topbar-actions">
-            <button class="icon-btn" id="btn-account" title="Ganti Password & Keamanan">🔑 <span class="icon-btn-label">Akun</span></button>
-            ${!isPwaInstalled() ? `<button class="icon-btn" id="btn-install-top" title="Pasang Aplikasi">📲 <span class="icon-btn-label">Pasang</span></button>` : ''}
+            <button class="icon-btn" id="btn-account" title="Ganti Password & Keamanan">${svgIcon('key', 14)} <span class="icon-btn-label">Akun</span></button>
+            ${!isPwaInstalled() ? `<button class="icon-btn" id="btn-install-top" title="Pasang Aplikasi">${svgIcon('upload', 14)} <span class="icon-btn-label">Pasang</span></button>` : ''}
             <button class="icon-btn" id="btn-logout">Keluar</button>
           </div>
         </header>
+
+        ${!integrity.valid && ui.tab !== 'audit' ? `
+          <div class="hash-warn-bar">
+            <div style="display:flex;align-items:center;gap:7px;min-width:0;">
+              ${svgIcon('shieldAlert', 15)}
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Integritas hash tidak cocok pada riwayat Audit Log.</span>
+            </div>
+            <button type="button" id="btn-goto-audit" class="hash-warn-link">Cek Audit</button>
+          </div>
+        ` : ''}
 
         <main class="content" id="view-root"></main>
 
@@ -4078,11 +4135,11 @@
               <span>Sistem Keuangan LPK</span>
             </div>
           </div>
-          <button class="nav-item ${ui.tab === 'home' ? 'active' : ''}" data-t="home"><span class="nav-ico">📊</span><span class="nav-label-mobile">Dashboard</span><span class="nav-label-desktop">Dashboard</span></button>
-          <button class="nav-item ${ui.tab === 'students' ? 'active' : ''}" data-t="students"><span class="nav-ico">👥</span><span class="nav-label-mobile">Siswa</span><span class="nav-label-desktop">Data Siswa</span></button>
-          <button class="nav-item ${ui.tab === 'verify' ? 'active' : ''}" data-t="verify"><span class="nav-ico">✅</span><span class="nav-label-mobile">Verifikasi</span><span class="nav-label-desktop">Verifikasi Manual</span>${pendingVerify ? `<span class="nav-dot">${pendingVerify}</span>` : ''}</button>
-          <button class="nav-item ${ui.tab === 'reports' ? 'active' : ''}" data-t="reports"><span class="nav-ico">📑</span><span class="nav-label-mobile">Laporan</span><span class="nav-label-desktop">Laporan Keuangan</span></button>
-          <button class="nav-item ${ui.tab === 'audit' ? 'active' : ''}" data-t="audit"><span class="nav-ico">🛡️</span><span class="nav-label-mobile">Audit</span><span class="nav-label-desktop">Audit Log</span></button>
+          <button class="nav-item ${ui.tab === 'home' ? 'active' : ''}" data-t="home"><span class="nav-ico">${svgIcon('home', 19)}</span><span class="nav-label-mobile">Dashboard</span><span class="nav-label-desktop">Dashboard</span></button>
+          <button class="nav-item ${ui.tab === 'students' ? 'active' : ''}" data-t="students"><span class="nav-ico">${svgIcon('users', 19)}</span><span class="nav-label-mobile">Siswa</span><span class="nav-label-desktop">Data Siswa</span></button>
+          <button class="nav-item ${ui.tab === 'verify' ? 'active' : ''}" data-t="verify"><span class="nav-ico">${svgIcon('checkSquare', 19)}</span><span class="nav-label-mobile">Verifikasi</span><span class="nav-label-desktop">Verifikasi Manual</span>${pendingVerify ? `<span class="nav-dot">${pendingVerify}</span>` : ''}</button>
+          <button class="nav-item ${ui.tab === 'reports' ? 'active' : ''}" data-t="reports"><span class="nav-ico">${svgIcon('fileText', 19)}</span><span class="nav-label-mobile">Laporan</span><span class="nav-label-desktop">Laporan Keuangan</span></button>
+          <button class="nav-item ${ui.tab === 'audit' ? 'active' : ''}" data-t="audit"><span class="nav-ico">${svgIcon('shield', 19)}</span><span class="nav-label-mobile">Audit</span><span class="nav-label-desktop">Audit Log</span></button>
           <div class="sidebar-user">
             <strong>${esc(session.user.name)}</strong>
             <small>${esc(session.user.email)}</small>
@@ -4090,6 +4147,9 @@
         </nav>
       </div>
     `;
+
+    const gotoAudit = document.getElementById('btn-goto-audit');
+    if (gotoAudit) gotoAudit.onclick = () => { ui.tab = 'audit'; render(); };
 
     document.getElementById('btn-account').onclick = showAccountSettingsModal;
     const installBtn = document.getElementById('btn-install-top');
