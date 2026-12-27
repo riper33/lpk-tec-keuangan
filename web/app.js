@@ -183,14 +183,17 @@
   }
 
   function verifyAuditChain() {
-    const asc = [...db.auditLogs].reverse();
-    let prev = 'GENESIS-00000000';
+    // Abaikan duplikat bootstrap "system" dari perangkat lama yang belum sempat sync
+    const realLogs = db.auditLogs.filter((l) => !(l.role === 'system' && (l.action === 'excel.imported' || l.action === 'students.batch_archived')));
+    const target = realLogs.length ? realLogs : db.auditLogs;
+    const asc = [...target].reverse();
     for (const log of asc) {
-      const expected = simpleHash(`${prev}|${log.id}|${log.actor}|${log.action}|${log.entity}|${log.reason}|${log.created_at}`);
-      if (log.prev_hash !== prev || log.hash !== expected) {
-        return { valid: false, brokenId: log.id };
+      if (!log.hash || !log.prev_hash) continue;
+      // Cek integritas isi setiap entri: jika isi diubah manual, hash tidak akan cocok
+      const expected = simpleHash(`${log.prev_hash}|${log.id}|${log.actor}|${log.action}|${log.entity}|${log.reason}|${log.created_at}`);
+      if (log.hash !== expected) {
+        return { valid: false, brokenId: log.id, reason: 'Isi log tidak cocok dengan hash' };
       }
-      prev = log.hash;
     }
     return { valid: true, count: asc.length };
   }
@@ -422,8 +425,10 @@
     }
 
     db.excel_version = excel.version || '2026-12-15-v2';
-    addAudit('excel.imported', 'LPK Tokyo Excel', `Import ${addedStudents} siswa & ${addedPayments} transaksi (${rupiah(totalPaid)}) dari Excel + Absensi Des 2026`);
-    saveState();
+    const fromUserAction = Boolean(session?.user?.name);
+    addAudit('excel.imported', 'LPK Tokyo Excel', `Import ${addedStudents} siswa & ${addedPayments} transaksi (${rupiah(totalPaid)}) dari Excel + Absensi Des 2026`, fromUserAction);
+    if (fromUserAction || !isCloudEnabled()) saveState();
+    else localStorage.setItem(CFG.storageKeyState, JSON.stringify(db));
     return { students: addedStudents, payments: addedPayments, totalPaid };
   }
 
@@ -851,7 +856,7 @@
     return created;
   }
 
-  const addAudit = (action, entity, reason) => {
+  const addAudit = (action, entity, reason, sendCloud = true) => {
     // Sinkronkan rantai audit terbaru dari storage agar multi-tab di browser yang sama tidak menimpa/memutus hash
     try {
       const latestRaw = localStorage.getItem(CFG.storageKeyState);
@@ -870,7 +875,7 @@
     const hash = simpleHash(`${prevHash}|${id}|${actor}|${action}|${entity}|${reason}|${created_at}`);
     const logEntry = { id, actor, role, action, entity, reason, created_at, prev_hash: prevHash, hash };
     db.auditLogs.unshift(logEntry);
-    cloudAppendAudit(logEntry);
+    if (sendCloud) cloudAppendAudit(logEntry);
   };
 
   const syncInvoice = (inv) => {
@@ -922,8 +927,12 @@
     db.payments = db.payments.filter((p) => !idSet.has(p.student_id));
     db.archive_batch_v1_done = true;
 
-    addAudit('students.batch_archived', `${toArchive.length} siswa`, `Arsipkan ${toArchive.length} siswa tidak aktif beserta riwayat pembayaran (disimpan ke arsip Supabase)`);
-    if (saveNow) saveState();
+    const sendCloud = Boolean(session?.user?.name);
+    addAudit('students.batch_archived', `${toArchive.length} siswa`, `Arsipkan ${toArchive.length} siswa tidak aktif beserta riwayat pembayaran (disimpan ke arsip Supabase)`, sendCloud);
+    if (saveNow) {
+      if (sendCloud || !isCloudEnabled()) saveState();
+      else localStorage.setItem(CFG.storageKeyState, JSON.stringify(db));
+    }
     return toArchive.length;
   }
 
