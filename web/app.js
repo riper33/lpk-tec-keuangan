@@ -182,6 +182,26 @@
     }
   }
 
+  function canonicalAuditTs(raw) {
+    if (!raw) return '';
+    const d = new Date(raw);
+    return Number.isNaN(d.getTime()) ? String(raw) : d.toISOString();
+  }
+
+  function computeAuditHash(log) {
+    const ts = canonicalAuditTs(log.created_at);
+    return simpleHash(`${log.prev_hash}|${log.id}|${log.actor}|${log.action}|${log.entity}|${log.reason || ''}|${ts}`);
+  }
+
+  function isAuditHashMatch(log) {
+    if (!log || !log.hash || !log.prev_hash) return true;
+    const expectedCanonical = computeAuditHash(log);
+    if (log.hash === expectedCanonical) return true;
+    // Fallback compatibility untuk log lokal yang dibuat dengan string timestamp mentah
+    const expectedRaw = simpleHash(`${log.prev_hash}|${log.id}|${log.actor}|${log.action}|${log.entity}|${log.reason || ''}|${log.created_at}`);
+    return log.hash === expectedRaw;
+  }
+
   function verifyAuditChain() {
     // Abaikan duplikat bootstrap "system" dari perangkat lama yang belum sempat sync
     const realLogs = db.auditLogs.filter((l) => !(l.role === 'system' && (l.action === 'excel.imported' || l.action === 'students.batch_archived')));
@@ -189,14 +209,13 @@
     const asc = [...target].reverse();
     for (const log of asc) {
       if (!log.hash || !log.prev_hash) continue;
-      const expected = simpleHash(`${log.prev_hash}|${log.id}|${log.actor}|${log.action}|${log.entity}|${log.reason}|${log.created_at}`);
-      if (log.hash !== expected) {
+      if (!isAuditHashMatch(log)) {
         return {
           valid: false,
           brokenId: log.id,
           event: log.action,
           log,
-          expectedHash: expected,
+          expectedHash: computeAuditHash(log),
           actualHash: log.hash,
           reason: 'Isi payload tidak cocok dengan checksum hash blok',
         };
@@ -208,8 +227,8 @@
   function showAuditInspectModal(log, expectedHash = null) {
     if (!log) return;
     const payload = JSON.stringify(log, null, 2);
-    const computed = expectedHash || simpleHash(`${log.prev_hash}|${log.id}|${log.actor}|${log.action}|${log.entity}|${log.reason}|${log.created_at}`);
-    const match = !log.hash || log.hash === computed;
+    const computed = expectedHash || computeAuditHash(log);
+    const match = isAuditHashMatch(log);
     openModal(`
       <div class="modal-header">
         <h3>Inspeksi Payload Audit #${esc(log.id)}</h3>
@@ -580,7 +599,7 @@
           reason: r.reason || '',
           prev_hash: r.prev_hash || '',
           hash: r.hash || '',
-          created_at: r.created_at,
+          created_at: canonicalAuditTs(r.created_at),
         }));
         localStorage.setItem(CFG.storageKeyState, JSON.stringify(db));
         return true;
@@ -4388,8 +4407,8 @@
 
       ${logs.map((l) => {
         const exp = Boolean(ui.auditExpandedIds && ui.auditExpandedIds[l.id]);
-        const computed = simpleHash(`${l.prev_hash}|${l.id}|${l.actor}|${l.action}|${l.entity}|${l.reason}|${l.created_at}`);
-        const isMatch = !l.hash || l.hash === computed;
+        const computed = computeAuditHash(l);
+        const isMatch = isAuditHashMatch(l);
         return `
         <div class="card compact-card ${!isMatch ? 'card-danger' : ''}">
           <div class="item-head" style="cursor:pointer;" data-audit-expand="${l.id}">
