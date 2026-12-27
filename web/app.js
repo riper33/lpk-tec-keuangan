@@ -1944,6 +1944,99 @@
     });
   }
 
+  function showRealizedDetailModal(month) {
+    const start = `${month}-01`;
+    const end = `${month}-31`;
+    const invs = db.invoices.filter((inv) => {
+      if (inv.status === 'batal') return false;
+      if (!inv.due_date || inv.due_date < start || inv.due_date > end) return false;
+      return Number(inv.paid_amount || 0) > 0;
+    });
+    const rows = [];
+    for (const inv of invs) {
+      const st = getStudent(inv.student_id);
+      if (!st) continue;
+      const cls = getClass(st.class_id);
+      const pays = db.payments.filter((p) => p.invoice_id === inv.id && p.status === 'paid');
+      if (pays.length) {
+        for (const p of pays) {
+          rows.push({
+            student: st,
+            cls,
+            inv,
+            amount: Number(p.gross_amount || 0),
+            paidAt: p.paid_at || p.transfer_date || '',
+            method: p.sender_bank_or_wallet || p.method || '-',
+            notes: p.notes || inv.stage_label || '-',
+            ref: p.payment_number || p.reference_number || '-',
+          });
+        }
+      } else {
+        rows.push({
+          student: st,
+          cls,
+          inv,
+          amount: Number(inv.paid_amount || 0),
+          paidAt: inv.due_date || '',
+          method: 'Rekap Sistem',
+          notes: inv.stage_label || '-',
+          ref: inv.invoice_number || '-',
+        });
+      }
+    }
+    rows.sort((a, b) => String(b.paidAt).localeCompare(String(a.paidAt)));
+    const totalNominal = rows.reduce((a, r) => a + r.amount, 0);
+
+    openModal(`
+      <div class="modal-header">
+        <h3>Rincian Realisasi Terbayar · ${esc(monthLabel(month))}</h3>
+        <button class="btn btn-sm btn-outline" data-close>Tutup</button>
+      </div>
+      <div class="card" style="background:#ECFDF5;border-color:#A7F3D0;padding:10px 12px;margin-bottom:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;color:#065F46;">
+          <span>Total <strong>${rows.length} transaksi</strong> dari <strong>${invs.length} tagihan</strong></span>
+          <strong style="font-size:15px;">${rupiah(totalNominal)}</strong>
+        </div>
+        <div style="font-size:11px;color:#047857;margin-top:2px;">Daftar seluruh pembayar yang sudah masuk ke angka Realisasi Terbayar bulan ${esc(monthLabel(month))}.</div>
+      </div>
+      <div class="search-icon-wrap" style="margin-bottom:8px;">
+        <span class="search-ico">${svgIcon('search', 14)}</span>
+        <input id="rd-search" type="search" placeholder="Cari nama siswa, NIS, kelas, atau keterangan..."/>
+      </div>
+      <div id="rd-list" style="max-height:52dvh;overflow-y:auto;display:flex;flex-direction:column;gap:7px;"></div>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      const listEl = el.querySelector('#rd-list');
+      const searchEl = el.querySelector('#rd-search');
+
+      const draw = () => {
+        const q = (searchEl.value || '').trim().toLowerCase();
+        const filtered = q ? rows.filter((r) => `${r.student.full_name} ${r.student.nis} ${r.cls?.name || ''} ${r.notes} ${r.method} ${r.ref}`.toLowerCase().includes(q)) : rows;
+        if (!filtered.length) {
+          listEl.innerHTML = '<div class="empty" style="padding:18px;">Belum ada pembayaran realisasi pada filter ini.</div>';
+          return;
+        }
+        listEl.innerHTML = filtered.map((r) => `
+          <div class="card compact-card" style="margin:0;border-color:#E2E8F0;">
+            <div class="item-head" style="align-items:flex-start;">
+              <div style="min-width:0;">
+                <strong style="font-size:13px;color:#0F172A;">${esc(r.student.full_name)}</strong>
+                <div class="item-meta"><code>${esc(r.student.nis)}</code> · ${esc(r.cls?.name || '-')} · ${esc(r.inv.stage_label)}</div>
+              </div>
+              <strong class="text-success" style="font-size:13.5px;flex-shrink:0;">${rupiah(r.amount)}</strong>
+            </div>
+            <div class="item-meta" style="margin-top:5px;padding-top:5px;border-top:1px dashed #E2E8F0;font-size:11px;">
+              <div><strong>Waktu:</strong> ${esc(r.paidAt.includes('T') ? fmtDateTime(r.paidAt) : fmtDate(r.paidAt))}</div>
+              <div><strong>Metode:</strong> ${esc(r.method)} · <strong>Ket:</strong> ${esc(r.notes)}</div>
+            </div>
+          </div>
+        `).join('');
+      };
+      draw();
+      searchEl.oninput = draw;
+    });
+  }
+
   function showMutationDetailModal(p) {
     if (!p) return;
     const st = getStudent(p.student_id);
@@ -2017,9 +2110,9 @@
             <div class="bh-lbl">Target Jatuh Tempo ${isSachou() ? `<button class="bh-edit-link" data-edit-monthly-target>Edit</button>` : ''}</div>
             <div class="bh-val">${hideAmt ? '•••' : rupiah(mv.target)}</div>
           </div>
-          <div>
-            <div class="bh-lbl">Realisasi Terbayar</div>
-            <div class="bh-val" style="color:#6EE7B7;">${hideAmt ? '•••' : rupiah(mv.realized)}</div>
+          <div id="btn-see-realized" style="cursor:pointer;" title="Klik untuk melihat daftar pembayar realisasi bulan ini">
+            <div class="bh-lbl">Realisasi Terbayar <span class="bh-edit-link">Lihat ↗</span></div>
+            <div class="bh-val" style="color:#6EE7B7;text-decoration:underline dotted rgba(110,231,183,0.55);text-underline-offset:3px;">${hideAmt ? '•••' : rupiah(mv.realized)}</div>
           </div>
           <div style="text-align:right;">
             <div class="bh-lbl" style="justify-content:flex-end;">Selisih Minus</div>
@@ -2178,6 +2271,7 @@
     container.querySelector('#m-next').onclick = () => { ui.month = shiftMonth(ui.month, 1); render(); };
     container.querySelector('#btn-toggle-eye').onclick = () => { ui.hideBalance = !ui.hideBalance; renderHome(container); };
     container.querySelector('#btn-toggle-recon').onclick = () => { ui.showReconInfo = !ui.showReconInfo; renderHome(container); };
+    container.querySelector('#btn-see-realized').onclick = () => showRealizedDetailModal(ui.month);
     const emtBtn = container.querySelector('[data-edit-monthly-target]');
     if (emtBtn) emtBtn.onclick = () => showEditMonthlyTargetModal(ui.month, mv);
     container.querySelector('#btn-see-minus').onclick = () => { ui.tab = 'reports'; ui.reportTab = 'monthly-variance'; render(); };
@@ -3537,7 +3631,7 @@
       </div>
       <div class="card" style="background:#FFFBEB;border-color:#FDE68A;margin-bottom:10px;padding:10px 12px;">
         <div style="font-size:12.5px;color:#92400E;">
-          <strong>Aman untuk Laporan Keuangan:</strong> Siswa akan disembunyikan dari daftar aktif, tetapi <strong>seluruh riwayat pembayaran (${paidCount} transaksi · ${rupiah(paidSum)}) dan laporan tetap tersimpan utuh</strong> dan tidak dihapus.
+          <strong>Arsip Permanen:</strong> Siswa beserta seluruh riwayat pembayaran (<strong>${paidCount} transaksi · ${rupiah(paidSum)}</strong>) akan <strong>dihapus dari tampilan aplikasi &amp; perhitungan</strong>, lalu dipindahkan ke tabel arsip database (<code>archived_students</code>, <code>archived_invoices</code>, <code>archived_payments</code>).
         </div>
       </div>
       <div class="proof-meta" style="margin-bottom:10px;">
@@ -3552,35 +3646,75 @@
         </div>
         <label style="display:flex;align-items:flex-start;gap:8px;font-size:12px;margin-bottom:12px;cursor:pointer;">
           <input type="checkbox" id="ar-confirm" style="width:auto;margin-top:2px;" required/>
-          <span>Saya mengerti siswa ini dihapus dari daftar aktif, sementara riwayat pembayarannya tetap ada di laporan.</span>
+          <span>Saya mengerti data siswa &amp; riwayat pembayarannya dipindahkan ke arsip database dan tidak tampil lagi di aplikasi.</span>
         </label>
-        <button class="btn btn-danger btn-block" type="submit">🗑️ Hapus dari Daftar Aktif</button>
+        <button class="btn btn-danger btn-block" type="submit">🗑️ Hapus &amp; Pindahkan ke Arsip</button>
       </form>
     `, (el) => {
       el.querySelector('[data-close]').onclick = closeModal;
-      el.querySelector('#archive-st-form').onsubmit = (e) => {
+      el.querySelector('#archive-st-form').onsubmit = async (e) => {
         e.preventDefault();
         const reason = el.querySelector('#ar-reason').value.trim();
         if (reason.length < 3) { toast('Isi alasan minimal 3 karakter.', 'error'); return; }
-        st.deleted_at = new Date().toISOString();
-        st.deleted_reason = reason;
-        st.deleted_by = session.user.name;
-        st.status = 'nonaktif';
+        const archivedAt = new Date().toISOString();
+        const stInvs = db.invoices.filter((i) => i.student_id === st.id);
+        const stPays = db.payments.filter((p) => p.student_id === st.id);
 
-        // Batalkan hanya tagihan yang belum ada pembayaran sama sekali agar tidak muncul di minus/tunggakan aktif.
-        // Tagihan yang sudah pernah dibayar & seluruh transaksi db.payments TIDAK disentuh.
-        db.invoices
-          .filter((i) => i.student_id === st.id && i.paid_amount === 0 && i.status !== 'batal')
-          .forEach((i) => {
-            i.status = 'batal';
-            i.cancelled_reason = `Siswa dihapus/keluar: ${reason}`;
-          });
+        db.archivedStudents = Array.isArray(db.archivedStudents) ? db.archivedStudents : [];
+        db.archivedInvoices = Array.isArray(db.archivedInvoices) ? db.archivedInvoices : [];
+        db.archivedPayments = Array.isArray(db.archivedPayments) ? db.archivedPayments : [];
 
-        addAudit('student.archived', st.nis, `${st.full_name} diarsipkan (riwayat tetap tersimpan) — ${reason}`);
+        db.archivedStudents.push({ ...st, status: 'nonaktif', archived_at: archivedAt, archived_reason: reason, archived_by: session.user.name });
+        db.archivedInvoices.push(...stInvs.map((i) => ({ ...i, archived_at: archivedAt })));
+        db.archivedPayments.push(...stPays.map((p) => ({ ...p, archived_at: archivedAt })));
+
+        // Hapus dari daftar aktif agar tidak tampil di app/web maupun perhitungan minus
+        db.payments = db.payments.filter((p) => p.student_id !== st.id);
+        db.invoices = db.invoices.filter((i) => i.student_id !== st.id);
+        db.students = db.students.filter((s) => s.id !== st.id);
+
+        // Sinkronkan juga pemindahan ke tabel arsip Supabase jika online
+        if (isCloudEnabled()) {
+          const { url } = getCloudCfg();
+          try {
+            await cloudUpsertTable('archived_students', [{
+              id: st.id, nis: st.nis || '', full_name: st.full_name || '', phone: st.phone || '',
+              class_id: st.class_id || null, entry_month: st.entry_month || null, entry_year: Number(st.entry_year || 2026),
+              status: 'nonaktif', archived_reason: reason, archived_at: archivedAt,
+            }], 'id');
+            if (stInvs.length) {
+              await cloudUpsertTable('archived_invoices', stInvs.map((i) => ({
+                id: i.id, invoice_number: i.invoice_number || '', student_id: i.student_id,
+                payment_type: i.payment_type || 'pembelajaran', stage_number: Number(i.stage_number || 1),
+                stage_label: i.stage_label || '', base_amount: Number(i.base_amount || 0),
+                discount_amount: Number(i.discount_amount || 0), target_amount: Number(i.target_amount || 0),
+                paid_amount: Number(i.paid_amount || 0), due_date: i.due_date || null, status: i.status || 'batal',
+                cancelled_reason: i.cancelled_reason || reason, archived_at: archivedAt,
+              })), 'id');
+            }
+            if (stPays.length) {
+              await cloudUpsertTable('archived_payments', stPays.map((p) => ({
+                id: p.id, payment_number: p.payment_number || '', order_id: p.order_id || null,
+                invoice_id: p.invoice_id, student_id: p.student_id, method: p.method || 'manual_transfer',
+                channel: p.channel || null, gross_amount: Number(p.gross_amount || 0),
+                gateway_fee: Number(p.gateway_fee || 0), net_amount: Number(p.net_amount || 0),
+                status: p.status || 'paid', paid_at: p.paid_at || null, transfer_date: p.transfer_date || null,
+                sender_bank_or_wallet: p.sender_bank_or_wallet || null, sender_account_name: p.sender_account_name || null,
+                reference_number: p.reference_number || null, notes: p.notes || null, receipt_number: p.receipt_number || null,
+                input_by: p.input_by || null, verified_by: p.verified_by || null, archived_at: archivedAt,
+              })), 'id');
+            }
+            await fetch(`${url}/rest/v1/payments?student_id=eq.${st.id}`, { method: 'DELETE', headers: cloudHeaders() });
+            await fetch(`${url}/rest/v1/invoices?student_id=eq.${st.id}`, { method: 'DELETE', headers: cloudHeaders() });
+            await fetch(`${url}/rest/v1/students?id=eq.${st.id}`, { method: 'DELETE', headers: cloudHeaders() });
+          } catch (_) {}
+        }
+
+        addAudit('student.archived', st.nis, `${st.full_name} dipindahkan ke arsip database (${stPays.length} transaksi) — ${reason}`);
         saveState();
         closeModal();
         ui.studentDetailId = null;
-        toast(`Siswa ${st.full_name} dihapus dari daftar aktif. Riwayat pembayaran tetap aman di laporan.`, 'success');
+        toast(`Siswa ${st.full_name} & ${stPays.length} riwayat dipindahkan ke tabel arsip database.`, 'success');
         render();
       };
     });
