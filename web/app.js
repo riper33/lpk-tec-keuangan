@@ -556,6 +556,7 @@
           // Jika tabel relasional tersedia di Supabase, sinkronkan editan langsung dari Table Editor
           await cloudPullRelationalTables();
           applyArchiveBatchV1(false);
+          applyArchiveBatchV2(false);
           cloud.status = 'synced';
           cloud.lastSyncAt = new Date().toISOString();
           cloud.lastError = null;
@@ -1002,11 +1003,48 @@
     return toArchive.length;
   }
 
+  const ARCHIVE_BATCH_V2_NAMES = new Set([
+    'MUHAMMAD IQBAL', 'MUHAMMAS IQBAL', 'MAULANA YUSUF', 'HALIMAH',
+  ]);
+
+  function applyArchiveBatchV2(saveNow = false) {
+    if (db.archive_batch_v2_done) return 0;
+    const normName = (s) => String(s || '').trim().replace(/\s+/g, ' ').toUpperCase();
+    const toArchive = db.students.filter((s) => ARCHIVE_BATCH_V2_NAMES.has(normName(s.full_name)));
+    if (!toArchive.length) {
+      db.archive_batch_v2_done = true;
+      return 0;
+    }
+    const idSet = new Set(toArchive.map((s) => s.id));
+    const archivedAt = new Date().toISOString();
+    db.archivedStudents = Array.isArray(db.archivedStudents) ? db.archivedStudents : [];
+    db.archivedInvoices = Array.isArray(db.archivedInvoices) ? db.archivedInvoices : [];
+    db.archivedPayments = Array.isArray(db.archivedPayments) ? db.archivedPayments : [];
+
+    db.archivedStudents.push(...toArchive.map((s) => ({ ...s, status: 'nonaktif', archived_at: archivedAt, archived_reason: 'Batch arsip siswa sudah tidak aktif v2 (Des 2026)' })));
+    db.archivedInvoices.push(...db.invoices.filter((i) => idSet.has(i.student_id)).map((i) => ({ ...i, archived_at: archivedAt })));
+    db.archivedPayments.push(...db.payments.filter((p) => idSet.has(p.student_id)).map((p) => ({ ...p, archived_at: archivedAt })));
+
+    db.students = db.students.filter((s) => !idSet.has(s.id));
+    db.invoices = db.invoices.filter((i) => !idSet.has(i.student_id));
+    db.payments = db.payments.filter((p) => !idSet.has(p.student_id));
+    db.archive_batch_v2_done = true;
+
+    const sendCloud = Boolean(session?.user?.name);
+    addAudit('students.batch_archived', `${toArchive.length} siswa (v2)`, `Arsipkan ${toArchive.map((s) => s.full_name).join(', ')} ke arsip database`, sendCloud);
+    if (saveNow) {
+      if (sendCloud || !isCloudEnabled()) saveState();
+      else localStorage.setItem(CFG.storageKeyState, JSON.stringify(db));
+    }
+    return toArchive.length;
+  }
+
   // Otomatis muat rekap Excel sekali bila database masih kosong (setelah helper siap)
   if (db.students.length === 0 && window.LPK_TEC_EXCEL_DATA) {
     loadTecExcelIntoDb(true);
   }
   applyArchiveBatchV1(true);
+  applyArchiveBatchV2(true);
   ensureAuditChain();
   const getStudent = (id) => db.students.find((s) => s.id === Number(id));
   const getClass = (id) => db.classes.find((c) => c.id === Number(id));
@@ -3292,12 +3330,23 @@
             </div>
             <div class="compact-foot">
               <span class="item-meta">Masuk <strong class="text-success">${rupiah(paid)}</strong> · Sisa <strong class="${rem > 0 ? 'text-danger' : 'text-success'}">${rupiah(rem)}</strong></span>
-              ${isArchived ? `<span class="text-muted" style="font-size:11px;">Riwayat aman</span>` : (rem > 0 ? `<button class="btn btn-sm btn-success" data-wa-student="${st.id}" style="padding:4px 9px;font-size:11px;">Tagih WA</button>` : `<span class="badge b-lunas" style="font-size:10px;">✓</span>`)}
+              ${isArchived ? `<span class="text-muted" style="font-size:11px;">Riwayat aman</span>` : `
+                <span class="btn-row" style="gap:5px;">
+                  ${isSachou() ? `<button class="btn btn-sm btn-outline-danger" data-archive-st="${st.id}" style="padding:4px 8px;font-size:11px;" title="Pindahkan ke DB Archive">Arsipkan</button>` : ''}
+                  ${rem > 0 ? `<button class="btn btn-sm btn-success" data-wa-student="${st.id}" style="padding:4px 9px;font-size:11px;">Tagih WA</button>` : `<span class="badge b-lunas" style="font-size:10px;">✓</span>`}
+                </span>
+              `}
             </div>
           </div>
         `;
       }).join('') || '<div class="card empty">Tidak ada siswa sesuai filter.</div>';
 
+      listWrap.querySelectorAll('[data-archive-st]').forEach((b) => {
+        b.onclick = (e) => {
+          e.stopPropagation();
+          showArchiveStudentModal(getStudent(Number(b.dataset.archiveSt)));
+        };
+      });
       listWrap.querySelectorAll('[data-wa-student]').forEach((b) => {
         b.onclick = (e) => {
           e.stopPropagation();
@@ -3480,46 +3529,132 @@
     });
   }
 
+  const JOB_FEE_SCHEMES = [
+    { key: '25_27', label: '25jt + 27jt (Total Rp52.000.000)', p1: 25000000, p2: 27000000 },
+    { key: '25_25', label: '25jt + 25jt (Total Rp50.000.000)', p1: 25000000, p2: 25000000 },
+    { key: '22_25', label: '22jt + 25jt (Total Rp47.000.000)', p1: 22000000, p2: 25000000 },
+    { key: '25_32', label: '25jt + 32jt (Total Rp57.000.000)', p1: 25000000, p2: 32000000 },
+    { key: 'custom', label: 'Custom (Atur Nominal Manual)', p1: 25000000, p2: 27000000 },
+  ];
+
+  function showGenerateJobInvoiceModal(st, onDone) {
+    openModal(`
+      <div class="modal-header">
+        <h3>Buat Tagihan Matching Job Otomatis</h3>
+        <button class="btn btn-sm btn-outline" data-close>Tutup</button>
+      </div>
+      <div class="proof-meta" style="margin-bottom:10px;">
+        <div class="kv-row"><span>Siswa</span><strong>${esc(st.full_name)} (${esc(st.nis)})</strong></div>
+        <div class="kv-row"><span>Kelas</span><strong>${esc(getClass(st.class_id)?.name || '-')} · Masuk ${esc(entryPeriodLabel(st))}</strong></div>
+      </div>
+      <form id="gen-job-form">
+        <div class="field">
+          <label>Pilih Skema Biaya Matching Job *</label>
+          <select id="gj-scheme">
+            ${JOB_FEE_SCHEMES.map((s) => `<option value="${s.key}">${esc(s.label)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label>Phase 1 - Awal Job (Rp)</label><input id="gj-p1" type="number" min="0" required value="25000000"/></div>
+          <div class="field"><label>Phase 2 - Saat COE Turun (Rp)</label><input id="gj-p2" type="number" min="0" required value="27000000"/></div>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label>Perusahaan / Kaisha</label><input id="gj-company" value="${esc(st.placement?.company_name || '')}" placeholder="Opsional"/></div>
+          <div class="field"><label>Kumiai / SO</label><input id="gj-kumiai" value="${esc(st.placement?.kumiai_name || '')}" placeholder="Opsional"/></div>
+        </div>
+        <button class="btn btn-primary btn-block" type="submit">Terbitkan 2 Tagihan Matching Job</button>
+      </form>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      const schSel = el.querySelector('#gj-scheme');
+      const p1El = el.querySelector('#gj-p1');
+      const p2El = el.querySelector('#gj-p2');
+      schSel.onchange = () => {
+        const picked = JOB_FEE_SCHEMES.find((x) => x.key === schSel.value);
+        if (picked && picked.key !== 'custom') {
+          p1El.value = picked.p1;
+          p2El.value = picked.p2;
+        }
+      };
+      el.querySelector('#gen-job-form').onsubmit = (e) => {
+        e.preventDefault();
+        const p1 = Number(p1El.value || 0);
+        const p2 = Number(p2El.value || 0);
+        if (p1 <= 0 && p2 <= 0) { toast('Minimal salah satu nominal Phase > 0.', 'error'); return; }
+        st.status = 'dapat_job';
+        st.placement = st.placement || {
+          company_name: el.querySelector('#gj-company').value.trim() || 'Matching Job',
+          kumiai_name: el.querySelector('#gj-kumiai').value.trim() || '-',
+          so_name: CFG.companyName,
+          placement_location: 'Jepang',
+          uses_dana_talang: false,
+          dana_talang_provider: null,
+          dana_talang_amount: null,
+          coe_status: 'proses',
+          coe_issued_at: null,
+        };
+        if (el.querySelector('#gj-company').value.trim()) st.placement.company_name = el.querySelector('#gj-company').value.trim();
+        if (el.querySelector('#gj-kumiai').value.trim()) st.placement.kumiai_name = el.querySelector('#gj-kumiai').value.trim();
+        createJobInvoicesForStudent(st, p1, p2);
+        addAudit('invoice.job_generated', st.nis, `Terbitkan tagihan otomatis Matching Job (${rupiah(p1)} + ${rupiah(p2)}) untuk ${st.full_name}`);
+        saveState();
+        closeModal();
+        toast(`Tagihan Matching Job (${rupiah(p1)} + ${rupiah(p2)}) berhasil dibuat!`, 'success');
+        if (onDone) onDone();
+      };
+    });
+  }
+
   function showAddStudentModal() {
+    const curYear = new Date().getFullYear();
     openModal(`
       <div class="modal-header"><h3>Tambah Siswa Baru</h3><button class="btn btn-sm btn-outline" data-close>Tutup</button></div>
       <form id="add-st-form">
         <div class="form-grid">
-          <div class="field"><label>NIS *</label><input id="ns-nis" required placeholder="LPK2026-010"/></div>
+          <div class="field"><label>NIS *</label><input id="ns-nis" required placeholder="LPK${curYear}-010"/></div>
           <div class="field"><label>Bulan Masuk</label>
             <select id="ns-month">
               <option value="">-- Pilih Bulan --</option>
-              ${MONTH_NAMES.slice(1).map((m, i) => `<option value="${i + 1}" ${i + 1 === 12 ? 'selected' : ''}>${m}</option>`).join('')}
+              ${MONTH_NAMES.slice(1).map((m, i) => `<option value="${i + 1}" ${i + 1 === (new Date().getMonth() + 1) ? 'selected' : ''}>${m}</option>`).join('')}
             </select>
           </div>
         </div>
         <div class="form-grid">
           <div class="field"><label>Nama Lengkap *</label><input id="ns-name" required/></div>
-          <div class="field"><label>Tahun Masuk *</label><input id="ns-year" type="number" required value="2026"/></div>
+          <div class="field"><label>Tahun Masuk *</label><input id="ns-year" type="number" min="2020" max="2100" required value="${curYear}"/></div>
         </div>
         <div class="form-grid">
-          <div class="field"><label>Kelas *</label><select id="ns-class">${db.classes.map((c) => `<option value="${c.id}">${esc(c.name)} (${c.entry_year})</option>`).join('')}</select></div>
+          <div class="field">
+            <label>Kelas Sensei (Reguler / Karyawan) *</label>
+            <select id="ns-class">${db.classes.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select>
+            <small>Tahun angkatan mengikuti kolom <strong>Tahun Masuk</strong> di atas (otomatis berlaku saat ganti tahun).</small>
+          </div>
           <div class="field"><label>No. HP / WA</label><input id="ns-phone" placeholder="0812..."/></div>
         </div>
         <div class="field">
           <label>Jenis / Status Siswa (Tagihan Otomatis)</label>
           <select id="ns-type">
-            <option value="aktif">Belajar LPK — otomatis Rp5.500.000 (DP Rp1,5jt + 3 cicilan)</option>
-            <option value="dapat_job">Sudah Matching / Dapat Job — otomatis Rp25jt + Rp30jt</option>
+            <option value="aktif">Belajar LPK — otomatis Rp5.500.000 (DP Rp1,5jt + 2 cicilan)</option>
+            <option value="dapat_job">Sudah Matching / Dapat Job — pilih skema biaya</option>
           </select>
         </div>
         <div id="ns-job-fields" style="display:none;background:#ECFDF5;border:1px solid #A7F3D0;border-radius:10px;padding:10px;margin-bottom:10px;">
-          <div style="font-size:12px;font-weight:700;color:#065F46;margin-bottom:6px;">Nominal Otomatis Matching Job (bisa disesuaikan)</div>
+          <div class="field" style="margin-bottom:8px;">
+            <label style="color:#065F46;">Skema Biaya Matching Job</label>
+            <select id="ns-job-scheme">
+              ${JOB_FEE_SCHEMES.map((s) => `<option value="${s.key}">${esc(s.label)}</option>`).join('')}
+            </select>
+          </div>
           <div class="form-grid">
             <div class="field" style="margin:0;"><label>Phase 1 - Awal Job (Rp)</label><input id="ns-job-p1" type="number" min="0" value="25000000"/></div>
-            <div class="field" style="margin:0;"><label>Phase 2 - Saat COE Turun (Rp)</label><input id="ns-job-p2" type="number" min="0" value="30000000"/></div>
+            <div class="field" style="margin:0;"><label>Phase 2 - Saat COE Turun (Rp)</label><input id="ns-job-p2" type="number" min="0" value="27000000"/></div>
           </div>
           <div class="form-grid" style="margin-top:6px;">
             <div class="field" style="margin:0;"><label>Perusahaan / Kaisha</label><input id="ns-company" placeholder="Opsional"/></div>
             <div class="field" style="margin:0;"><label>Kumiai / SO</label><input id="ns-kumiai" placeholder="Opsional"/></div>
           </div>
         </div>
-        <p class="item-meta" id="ns-hint">Otomatis menerbitkan paket pembelajaran Rp5.500.000 (DP Rp1.500.000 + 3 cicilan).</p>
+        <p class="item-meta" id="ns-hint">Otomatis menerbitkan paket pembelajaran Rp5.500.000 (DP Rp1.500.000 + 2 cicilan @Rp2.000.000).</p>
         <button class="btn btn-primary btn-block" type="submit">Simpan & Terbitkan Tagihan</button>
       </form>
     `, (el) => {
@@ -3527,23 +3662,34 @@
       const typeSel = el.querySelector('#ns-type');
       const jobBox = el.querySelector('#ns-job-fields');
       const hintEl = el.querySelector('#ns-hint');
+      const schSel = el.querySelector('#ns-job-scheme');
+      const p1El = el.querySelector('#ns-job-p1');
+      const p2El = el.querySelector('#ns-job-p2');
+      schSel.onchange = () => {
+        const picked = JOB_FEE_SCHEMES.find((x) => x.key === schSel.value);
+        if (picked && picked.key !== 'custom') {
+          p1El.value = picked.p1;
+          p2El.value = picked.p2;
+        }
+      };
       typeSel.onchange = () => {
         const isJob = typeSel.value === 'dapat_job';
         jobBox.style.display = isJob ? 'block' : 'none';
         hintEl.textContent = isJob
-          ? 'Otomatis menerbitkan 2 tagihan Matching Job: Phase 1 (Awal Job) + Phase 2 (Saat COE Turun).'
-          : 'Otomatis menerbitkan paket pembelajaran Rp5.500.000 (DP Rp1.500.000 + 3 cicilan).';
+          ? 'Otomatis menerbitkan 2 tagihan Matching Job sesuai skema yang dipilih (Phase 1 Awal + Phase 2 COE Turun).'
+          : 'Otomatis menerbitkan paket pembelajaran Rp5.500.000 (DP Rp1.500.000 + 2 cicilan @Rp2.000.000).';
       };
 
       el.querySelector('#add-st-form').onsubmit = (e) => {
         e.preventDefault();
         const id = nextId(db.students);
         const isJob = typeSel.value === 'dapat_job';
+        const yr = Number(el.querySelector('#ns-year').value) || curYear;
         const st = {
           id, nis: el.querySelector('#ns-nis').value.trim(), full_name: el.querySelector('#ns-name').value.trim(),
           phone: el.querySelector('#ns-phone').value.trim(), class_id: Number(el.querySelector('#ns-class').value),
           entry_month: el.querySelector('#ns-month').value ? Number(el.querySelector('#ns-month').value) : null,
-          entry_year: Number(el.querySelector('#ns-year').value), status: isJob ? 'dapat_job' : 'aktif',
+          entry_year: yr, status: isJob ? 'dapat_job' : 'aktif',
           qr_token: uuid(),
           placement: isJob ? {
             company_name: el.querySelector('#ns-company').value.trim() || 'Matching Job',
@@ -3559,21 +3705,21 @@
         };
         db.students.push(st);
         if (isJob) {
-          const p1 = Number(el.querySelector('#ns-job-p1').value || 25000000);
-          const p2 = Number(el.querySelector('#ns-job-p2').value || 30000000);
+          const p1 = Number(p1El.value || 0);
+          const p2 = Number(p2El.value || 0);
           createJobInvoicesForStudent(st, p1, p2);
           addAudit('student.created', `student #${id}`, `Tambah siswa Matching Job ${st.full_name} + tagihan otomatis (${rupiah(p1)} + ${rupiah(p2)})`);
         } else {
-          [[0, 'DP / Awal Pembelajaran', 1500000, 7], [1, 'Cicilan Tahap 1', 1500000, 30], [2, 'Cicilan Tahap 2', 1500000, 60], [3, 'Cicilan Tahap 3', 1000000, 90]].forEach(([stage, label, amt, days]) => {
+          [[0, 'DP / Awal Pembelajaran', 1500000, 7], [1, 'Cicilan Tahap 1', 2000000, 30], [2, 'Cicilan Tahap 2', 2000000, 60]].forEach(([stage, label, amt, days]) => {
             const invId = nextId(db.invoices);
             db.invoices.push({
-              id: invId, invoice_number: `INV-2026-${String(invId).padStart(6, '0')}`,
+              id: invId, invoice_number: `INV-${yr}-${String(invId).padStart(6, '0')}`,
               student_id: id, payment_type: 'pembelajaran', stage_number: stage, stage_label: label,
               base_amount: amt, discount_amount: 0, target_amount: amt, paid_amount: 0,
               due_date: new Date(Date.now() + days * 86400000).toISOString().slice(0, 10), status: 'belum_bayar',
             });
           });
-          addAudit('student.created', `student #${id}`, `Tambah siswa ${st.full_name} + paket pembelajaran Rp5,5jt`);
+          addAudit('student.created', `student #${id}`, `Tambah siswa ${st.full_name} + paket pembelajaran Rp5,5jt (DP Rp1,5jt + 2 cicilan)`);
         }
         saveState();
         closeModal();
@@ -3606,7 +3752,7 @@
         <div class="form-grid">
           <div class="field">
             <label>Kelas (bisa pindah bila salah input) *</label>
-            <select id="es-class">${db.classes.map((c) => `<option value="${c.id}" ${c.id === st.class_id ? 'selected' : ''}>${esc(c.name)} (${c.entry_year})</option>`).join('')}</select>
+            <select id="es-class">${db.classes.map((c) => `<option value="${c.id}" ${c.id === st.class_id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>
           </div>
           <div class="field">
             <label>Status Siswa</label>
@@ -3620,10 +3766,13 @@
         </div>
         <div class="field"><label>No. HP / WhatsApp</label><input id="es-phone" value="${esc(st.phone || '')}" placeholder="0812..."/></div>
         <div id="es-auto-job-wrap" style="display:${st.status === 'dapat_job' && !db.invoices.some((i) => i.student_id === st.id && i.payment_type === 'job' && i.status !== 'batal') ? 'block' : 'none'};background:#ECFDF5;border:1px solid #A7F3D0;border-radius:10px;padding:9px 10px;margin-bottom:10px;">
-          <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:#065F46;cursor:pointer;margin:0;">
+          <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:#065F46;cursor:pointer;margin-bottom:6px;">
             <input type="checkbox" id="es-auto-job" checked style="width:auto;"/>
-            <span>Otomatis buat tagihan Matching Job (<strong>Rp25.000.000</strong> + <strong>Rp30.000.000</strong>)</span>
+            <span>Otomatis buat tagihan Matching Job sesuai skema:</span>
           </label>
+          <select id="es-job-scheme" style="width:100%;padding:7px 9px;border-radius:8px;border:1px solid #6EE7B7;font-size:12px;">
+            ${JOB_FEE_SCHEMES.filter((s) => s.key !== 'custom').map((s) => `<option value="${s.key}">${esc(s.label)}</option>`).join('')}
+          </select>
         </div>
         <div class="field"><label>Alasan Perubahan (untuk Audit Log)</label><input id="es-reason" required minlength="3" placeholder="cth: Salah input kelas saat import"/></div>
         <button class="btn btn-primary btn-block" type="submit">Simpan Perubahan Data Siswa</button>
@@ -3653,13 +3802,14 @@
 
         let autoJobNote = '';
         if (st.status === 'dapat_job' && !hasJobInv && el.querySelector('#es-auto-job')?.checked) {
-          createJobInvoicesForStudent(st, 25000000, 30000000);
+          const picked = JOB_FEE_SCHEMES.find((x) => x.key === el.querySelector('#es-job-scheme')?.value) || JOB_FEE_SCHEMES[0];
+          createJobInvoicesForStudent(st, picked.p1, picked.p2);
           st.placement = st.placement || {
             company_name: 'Matching Job', kumiai_name: '-', so_name: CFG.companyName,
             placement_location: 'Jepang', uses_dana_talang: false, dana_talang_provider: null,
             dana_talang_amount: null, coe_status: 'proses', coe_issued_at: null,
           };
-          autoJobNote = ' + tagihan otomatis Matching Job (Rp25jt + Rp30jt)';
+          autoJobNote = ` + tagihan otomatis Matching Job (${rupiah(picked.p1)} + ${rupiah(picked.p2)})`;
         }
 
         addAudit('student.updated', st.nis, `${st.full_name} (Kelas: ${oldClass} → ${newClass}, Masuk: ${entryPeriodLabel(st)})${autoJobNote} — ${reason}`);
@@ -3856,7 +4006,7 @@
       const hasJobInv = activeInvs.some((i) => i.payment_type === 'job');
       const addJobBtnHtml = (!isArchived && !hasJobInv) ? `
         <div style="margin-bottom:10px;">
-          <button class="btn btn-sm btn-outline-primary btn-block" id="btn-gen-job-inv">+ Buat Tagihan Matching Job Otomatis (Rp25.000.000 + Rp30.000.000)</button>
+          <button class="btn btn-sm btn-outline-primary btn-block" id="btn-gen-job-inv">+ Buat Tagihan Matching Job Otomatis (Pilih Skema)</button>
         </div>
       ` : '';
       body.innerHTML = addJobBtnHtml + invs.map((inv) => {
@@ -3904,20 +4054,7 @@
 
       const genJobBtn = body.querySelector('#btn-gen-job-inv');
       if (genJobBtn) {
-        genJobBtn.onclick = () => {
-          if (!confirm(`Tambahkan tagihan otomatis Matching Job (Phase 1: Rp25.000.000 + Phase 2: Rp30.000.000) untuk ${st.full_name}?`)) return;
-          st.status = 'dapat_job';
-          st.placement = st.placement || {
-            company_name: 'Matching Job', kumiai_name: '-', so_name: CFG.companyName,
-            placement_location: 'Jepang', uses_dana_talang: false, dana_talang_provider: null,
-            dana_talang_amount: null, coe_status: 'proses', coe_issued_at: null,
-          };
-          createJobInvoicesForStudent(st, 25000000, 30000000);
-          addAudit('invoice.job_generated', st.nis, `Terbitkan tagihan otomatis Matching Job (Rp25jt + Rp30jt) untuk ${st.full_name}`);
-          saveState();
-          toast('Tagihan Matching Job otomatis ditambahkan!', 'success');
-          renderStudentDetail(container, stId);
-        };
+        genJobBtn.onclick = () => showGenerateJobInvoiceModal(st, () => renderStudentDetail(container, stId));
       }
       body.querySelectorAll('[data-sd-proof]').forEach((b) => { b.onclick = () => showProofModal(db.payments.find((p) => p.id === Number(b.dataset.sdProof)), true); });
       body.querySelectorAll('[data-sd-kwt]').forEach((b) => { b.onclick = () => printReceipt(db.payments.find((p) => p.id === Number(b.dataset.sdKwt))); });
