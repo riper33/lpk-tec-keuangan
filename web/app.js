@@ -3045,11 +3045,43 @@
     });
   }
 
+  function openCancelGatewayModal(p) {
+    if (!p) return;
+    if (!requireSachou('Batalkan Transaksi QRIS / VA DOKU')) return;
+    const st = getStudent(p.student_id);
+    const inv = db.invoices.find((i) => i.id === p.invoice_id);
+    openModal(`
+      <div class="modal-header"><h3>Batalkan ${esc((p.method || 'gateway').toUpperCase())} Pending</h3><button class="btn btn-sm btn-outline" data-close>Tutup</button></div>
+      <p class="item-meta" style="margin-bottom:10px;">
+        Transaksi <strong>${esc(p.payment_number || '-')}</strong> untuk <strong>${esc(st?.full_name || '-')}</strong> (${esc(inv?.stage_label || '-')}, <strong>${rupiah(p.gross_amount)}</strong>) akan ditandai <strong>BATAL</strong> dan tidak lagi menunggu pembayaran. Riwayat tetap tersimpan di Audit Log.
+      </p>
+      <form id="cancel-gw-form">
+        <div class="field"><label>Alasan Pembatalan (Wajib)</label><textarea id="cgw-r" rows="3" required minlength="5" placeholder="Contoh: Salah input manual / siswa tidak jadi bayar lewat QRIS"></textarea></div>
+        <button class="btn btn-danger btn-block" type="submit">Konfirmasi Batalkan Transaksi</button>
+      </form>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      el.querySelector('#cancel-gw-form').onsubmit = (e) => {
+        e.preventDefault();
+        const reason = el.querySelector('#cgw-r').value.trim();
+        p.status = 'cancelled';
+        p.cancelled_reason = reason;
+        p.verified_by = `${session.user.name} (Dibatalkan)`;
+        syncInvoice(db.invoices.find((i) => i.id === p.invoice_id));
+        addAudit('payment.gateway_cancelled_by_sachou', p.payment_number, reason);
+        saveState();
+        closeModal();
+        toast('Transaksi QRIS / VA pending berhasil dibatalkan.', 'success');
+        render();
+      };
+    });
+  }
+
   function renderVerifyManual(container) {
     const vf = ui.verifyFilter;
     const pendingItems = db.payments.filter((p) => p.method === 'manual_transfer' && p.status === 'pending');
     const pendingGatewayItems = db.payments.filter((p) => p.method !== 'manual_transfer' && p.status === 'pending');
-    const allHistory = db.payments.filter((p) => p.method === 'manual_transfer' && p.status !== 'pending').sort((a, b) => b.id - a.id);
+    const allHistory = db.payments.filter((p) => (p.method === 'manual_transfer' || p.status === 'cancelled') && p.status !== 'pending').sort((a, b) => b.id - a.id);
 
     container.innerHTML = `
       <div class="section-title">
@@ -3067,7 +3099,15 @@
           ${pendingGatewayItems.map((p) => {
             const st = getStudent(p.student_id);
             const inv = db.invoices.find((i) => i.id === p.invoice_id);
-            return `<div class="pay-mini-row"><span><strong>${esc(st?.full_name || '-')}</strong> · ${esc(inv?.stage_label || '-')} · ${rupiah(p.gross_amount)}</span><span class="badge b-sebagian">${esc(p.method.toUpperCase())}</span></div>`;
+            return `
+              <div class="pay-mini-row" style="flex-wrap:wrap;gap:6px;align-items:center;">
+                <span style="flex:1;min-width:170px;"><strong>${esc(st?.full_name || '-')}</strong> · ${esc(inv?.stage_label || '-')} · ${rupiah(p.gross_amount)}</span>
+                <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                  <span class="badge b-sebagian">${esc(p.method.toUpperCase())}</span>
+                  ${isSachou() ? `<button type="button" class="btn btn-sm btn-outline-danger" data-cancel-gw="${p.id}">Batalkan</button>` : ''}
+                </div>
+              </div>
+            `;
           }).join('')}
         </div>
       ` : ''}
@@ -3125,7 +3165,7 @@
           <span class="search-ico">${svgIcon('search', 14)}</span>
           <input id="vf-search" type="search" value="${esc(vf.search)}" placeholder="Cari nama, NIS, atau no. pembayaran..."/>
         </div>
-        <div class="form-grid" style="grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;">
+        <div class="form-grid" style="grid-template-columns:1.25fr 1fr 1fr;gap:6px;">
           <select id="vf-status" class="vf-input">
             <option value="all" ${vf.status === 'all' ? 'selected' : ''}>Semua Status</option>
             <option value="paid" ${vf.status === 'paid' ? 'selected' : ''}>Lunas</option>
@@ -3173,7 +3213,7 @@
               <div class="item-head" style="align-items:center;">
                 <div style="min-width:0;">
                   <div class="item-title" style="font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(st?.full_name || '-')}</div>
-                  <div class="item-meta"><code>${esc(p.payment_number)}</code> · ${fmtDate(p.paid_at || p.transfer_date)}</div>
+                  <div class="item-meta"><code>${esc(p.payment_number)}</code> · ${fmtDate(p.paid_at || p.transfer_date)}${p.method !== 'manual_transfer' ? ` · <strong>${esc((p.method || '').toUpperCase())}</strong>` : ''}</div>
                 </div>
                 <div style="text-align:right;flex-shrink:0;">
                   <strong style="font-size:13.5px;display:block;">${rupiah(p.gross_amount)}</strong>
@@ -3181,7 +3221,7 @@
                 </div>
               </div>
               <div class="btn-row" style="margin-top:8px;">
-                <button class="btn btn-sm btn-outline" data-view-proof="${p.id}">Bukti</button>
+                ${p.method === 'manual_transfer' ? `<button class="btn btn-sm btn-outline" data-view-proof="${p.id}">Bukti</button>` : ''}
                 ${p.status === 'paid' ? `<button class="btn btn-sm btn-outline-primary" data-kwt-man="${p.id}">Kuitansi PDF</button>` : ''}
                 ${p.status === 'paid' && isSachou() ? `<button class="btn btn-sm btn-outline-danger" data-void-man="${p.id}">Void</button>` : ''}
               </div>
@@ -3220,6 +3260,7 @@
     container.querySelector('#btn-new-manual').onclick = () => showManualInputModal(null);
     const bm = container.querySelector('#btn-batch-manual');
     if (bm) bm.onclick = showBatchPaidModal;
+    container.querySelectorAll('[data-cancel-gw]').forEach((b) => { b.onclick = () => openCancelGatewayModal(db.payments.find((x) => x.id === Number(b.dataset.cancelGw))); });
     container.querySelectorAll('[data-view-proof]').forEach((b) => { b.onclick = () => showProofModal(db.payments.find((x) => x.id === Number(b.dataset.viewProof)), true); });
     container.querySelectorAll('[data-verify]').forEach((b) => { b.onclick = () => approveManualPayment(db.payments.find((x) => x.id === Number(b.dataset.verify))); });
     container.querySelectorAll('[data-reject]').forEach((b) => { b.onclick = () => openRejectPaymentModal(db.payments.find((x) => x.id === Number(b.dataset.reject))); });
