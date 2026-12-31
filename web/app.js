@@ -532,7 +532,7 @@
   }
 
   async function cloudPullState(silent = true) {
-    if (!isCloudEnabled() || cloud.inFlight || (silent && cloud.pendingPush)) return false;
+    if (!isCloudEnabled() || cloud.inFlight || cloud.pushing || (silent && cloud.pendingPush)) return false;
     const { url, stateId } = getCloudCfg();
     cloud.inFlight = true;
     try {
@@ -547,7 +547,8 @@
         const remote = rows[0].data;
         const remoteVer = Number(rows[0].version || 0);
         const localVer = Number(db._cloud_version || 0);
-        if (remoteVer >= localVer || !silent) {
+        // Hanya timpa state lokal jika versi server benar-benar lebih baru (mencegah editan lokal kembali ke nominal lama)
+        if (remoteVer > localVer || (!silent && !cloud.pendingPush)) {
           db = remote;
           db._cloud_version = remoteVer;
           localStorage.setItem(CFG.storageKeyState, JSON.stringify(db));
@@ -616,6 +617,7 @@
   async function cloudPushState(force = false) {
     if (!isCloudEnabled()) return false;
     const { url, stateId } = getCloudCfg();
+    cloud.pushing = true;
     try {
       cloud.status = 'syncing';
       const nextVer = Number(db._cloud_version || 0) + 1;
@@ -634,18 +636,20 @@
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       localStorage.setItem(CFG.storageKeyState, JSON.stringify(db));
+      // Tunggu sinkronisasi tabel relasional selesai dulu agar pull tidak menimpa editan lokal dengan data lama
+      await cloudPushRelationalTables().catch(() => {});
       cloud.pendingPush = false;
       cloud.status = 'synced';
       cloud.lastSyncAt = new Date().toISOString();
       cloud.lastError = null;
-      // Sinkronkan juga ke tabel relasional agar bisa dilihat & diedit langsung di Supabase Table Editor
-      cloudPushRelationalTables().catch(() => {});
       return true;
     } catch (err) {
       cloud.status = 'error';
       cloud.lastError = String(err?.message || err);
       if (force) toast(`Gagal menyimpan ke DB online: ${cloud.lastError}`, 'error');
       return false;
+    } finally {
+      cloud.pushing = false;
     }
   }
 
@@ -2494,7 +2498,7 @@
         ${isSachou() ? `
           <div class="form-grid">
             <button class="btn btn-outline-primary" type="submit" data-mode="pending">Simpan (Menunggu)</button>
-            <button class="btn btn-success" type="submit" data-mode="direct_paid">✓ Langsung Lunas (Sachou)</button>
+            <button class="btn btn-success" type="submit" data-mode="direct_paid">Langsung Lunas</button>
           </div>
         ` : `<button class="btn btn-primary btn-block" type="submit" data-mode="pending">Simpan & Ajukan Persetujuan Sachou</button>`}
       </form>
@@ -3087,14 +3091,14 @@
       <div class="section-title">
         <span>Verifikasi Transfer Manual (${pendingItems.length})</span>
         <div class="btn-row">
-          ${isSachou() ? `<button class="btn btn-sm btn-success" id="btn-batch-manual">⚡ Pelunasan Masal</button>` : ''}
+          ${isSachou() ? `<button class="btn btn-sm btn-success" id="btn-batch-manual">Pelunasan Masal</button>` : ''}
           <button class="btn btn-sm btn-primary" id="btn-new-manual">+ Input Manual</button>
         </div>
       </div>
 
       ${pendingGatewayItems.length ? `
         <div class="card" style="background:#FFFBEB;border-color:#FCD34D;">
-          <div class="item-title" style="font-size:13.5px;color:#92400E;margin-bottom:6px;">⏳ QRIS / VA DOKU Belum Dibayar (${pendingGatewayItems.length})</div>
+          <div class="item-title" style="font-size:13.5px;color:#92400E;margin-bottom:4px;">QRIS / VA DOKU Belum Dibayar (${pendingGatewayItems.length})</div>
           <div class="item-meta" style="margin-bottom:8px;">Transaksi gateway menunggu pembayaran siswa (bukan bukti transfer manual).</div>
           ${pendingGatewayItems.map((p) => {
             const st = getStudent(p.student_id);
@@ -3115,7 +3119,7 @@
       ${!isSachou() ? `
         <div class="card" style="background:#EFF6FF;border-color:#BFDBFE;">
           <div class="item-meta" style="color:#1E3A8A;">
-            🔒 <strong>Guard Peran Aktif:</strong> Anda dapat menginput bukti transfer manual. Tombol <em>Approve / Tolak / Void</em> hanya aktif untuk <strong>Sachou</strong>.
+            <strong>Akses Terbatas:</strong> Anda dapat menginput bukti transfer manual. Tombol <em>Approve, Tolak, Batalkan, dan Void</em> hanya aktif untuk <strong>Sachou</strong>.
           </div>
         </div>
       ` : ''}
@@ -3149,7 +3153,7 @@
                 ${isSachou() ? `
                   <button class="btn btn-sm btn-success" data-verify="${p.id}">Approve</button>
                   <button class="btn btn-sm btn-outline-danger" data-reject="${p.id}">Tolak</button>
-                ` : `<button class="btn btn-sm btn-outline" disabled>🔒 Khusus Sachou</button>`}
+                ` : `<button class="btn btn-sm btn-outline" disabled>Khusus Sachou</button>`}
               </div>
             </div>
           </div>
@@ -4100,6 +4104,7 @@
                     <span class="btn-row">
                       ${p.method === 'manual_transfer' ? `<button class="btn btn-sm btn-outline" data-sd-proof="${p.id}">Bukti</button>` : ''}
                       ${p.status === 'paid' ? `<button class="btn btn-sm btn-outline-primary" data-sd-kwt="${p.id}">Kuitansi</button>` : ''}
+                      ${p.status === 'pending' && isSachou() ? `<button class="btn btn-sm btn-outline-danger" data-sd-cancel-pending="${p.id}">Batalkan</button>` : ''}
                       ${p.status === 'paid' && isSachou() ? `<button class="btn btn-sm btn-outline-danger" data-sd-void="${p.id}">Void</button>` : ''}
                     </span>
                   </div>
@@ -4108,13 +4113,13 @@
             ` : ''}
             ${inv.status !== 'batal' ? `
               <div class="btn-row" style="margin-top:10px;">
-                ${inv.status !== 'lunas' ? `<button class="btn btn-sm btn-primary" data-man-inv="${inv.id}">+ Input Transfer Manual</button>` : ''}
+                ${inv.status !== 'lunas' ? `<button class="btn btn-sm btn-primary" data-man-inv="${inv.id}">+ Input Manual</button>` : ''}
                 ${inv.status !== 'lunas' ? `<button class="btn btn-sm btn-outline-primary" data-gw-inv="${inv.id}">QRIS / VA DOKU</button>` : ''}
-                ${inv.status !== 'lunas' ? `<button class="btn btn-sm btn-success" data-wa-inv="${inv.id}">📲 WA Tagih</button>` : ''}
+                ${inv.status !== 'lunas' ? `<button class="btn btn-sm btn-success" data-wa-inv="${inv.id}">WA Tagih</button>` : ''}
                 ${isSachou() ? `
                   <button class="btn btn-sm btn-outline" data-edit-inv="${inv.id}">Atur Nominal</button>
                   <button class="btn btn-sm btn-outline-danger" data-cancel-inv="${inv.id}">Batalkan</button>
-                ` : `<span class="badge b-batal">🔒 Edit/Batal: Sachou</span>`}
+                ` : `<span class="badge b-batal">Edit/Batal: Sachou</span>`}
               </div>
             ` : `<div class="item-meta text-danger" style="margin-top:4px;">Alasan batal: ${esc(inv.cancelled_reason || '-')}</div>`}
           </div>
@@ -4127,6 +4132,14 @@
       }
       body.querySelectorAll('[data-sd-proof]').forEach((b) => { b.onclick = () => showProofModal(db.payments.find((p) => p.id === Number(b.dataset.sdProof)), true); });
       body.querySelectorAll('[data-sd-kwt]').forEach((b) => { b.onclick = () => printReceipt(db.payments.find((p) => p.id === Number(b.dataset.sdKwt))); });
+      body.querySelectorAll('[data-sd-cancel-pending]').forEach((b) => {
+        b.onclick = () => {
+          const p = db.payments.find((x) => x.id === Number(b.dataset.sdCancelPending));
+          if (!p) return;
+          if (p.method === 'manual_transfer') openRejectPaymentModal(p);
+          else openCancelGatewayModal(p);
+        };
+      });
       body.querySelectorAll('[data-sd-void]').forEach((b) => { b.onclick = () => voidPaidPaymentModal(db.payments.find((p) => p.id === Number(b.dataset.sdVoid))); });
       body.querySelectorAll('[data-man-inv]').forEach((b) => { b.onclick = () => showManualInputModal(Number(b.dataset.manInv)); });
       body.querySelectorAll('[data-gw-inv]').forEach((b) => { b.onclick = () => showGatewayModal(db.invoices.find((i) => i.id === Number(b.dataset.gwInv))); });
@@ -4203,37 +4216,70 @@
   }
 
   function showEditInvoiceModal(inv) {
+    if (!inv) return;
     if (!requireSachou('Ubah Nominal / Potongan Tagihan')) return;
+    const initBase = Number.isFinite(Number(inv.base_amount)) && Number(inv.base_amount) > 0
+      ? Number(inv.base_amount)
+      : Number(inv.target_amount || 0);
+    const initDisc = Number.isFinite(Number(inv.discount_amount)) ? Number(inv.discount_amount) : 0;
+    const paidNow = Number(inv.paid_amount || 0);
     openModal(`
-      <div class="modal-header"><h3>Atur ${esc(inv.stage_label)} (Sachou)</h3><button class="btn btn-sm btn-outline" data-close>Tutup</button></div>
+      <div class="modal-header"><h3>Atur ${esc(inv.stage_label)}</h3><button class="btn btn-sm btn-outline" data-close>Tutup</button></div>
+      <div class="item-meta" style="margin-bottom:10px;">Sudah masuk saat ini: <strong>${rupiah(paidNow)}</strong>. Nominal akhir (Dasar - Potongan) tidak boleh lebih kecil dari jumlah yang sudah masuk.</div>
       <form id="edit-inv-form">
         <div class="form-grid">
-          <div class="field"><label>Nominal Dasar (Rp)</label><input id="ei-base" type="number" value="${inv.base_amount}" required/></div>
-          <div class="field"><label>Potongan (Rp)</label><input id="ei-disc" type="number" value="${inv.discount_amount}" required/></div>
+          <div class="field"><label for="ei-base">Nominal Dasar (Rp)</label><input id="ei-base" type="number" min="0" step="1000" value="${initBase}" required/></div>
+          <div class="field"><label for="ei-disc">Potongan (Rp)</label><input id="ei-disc" type="number" min="0" step="1000" value="${initDisc}" required/></div>
         </div>
-        <div class="field"><label>Jatuh Tempo</label><input id="ei-due" type="date" value="${esc(inv.due_date || '')}"/></div>
-        <div class="field"><label>Alasan Perubahan (Wajib)</label><textarea id="ei-reason" rows="2" required minlength="5"></textarea></div>
+        <div id="ei-preview" class="kv-row" style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:8px 12px;margin-bottom:10px;">
+          <span>Target Akhir</span><strong id="ei-target-val">${rupiah(Math.max(0, initBase - initDisc))}</strong>
+        </div>
+        <div id="ei-err" class="hidden" style="font-size:12px;color:#B91C1C;background:#FEF2F2;border:1px solid #FECACA;border-radius:10px;padding:8px 10px;margin-bottom:10px;"></div>
+        <div class="field"><label for="ei-due">Jatuh Tempo</label><input id="ei-due" type="date" value="${esc(inv.due_date || '')}"/></div>
+        <div class="field"><label for="ei-reason">Alasan Perubahan (Wajib)</label><textarea id="ei-reason" rows="2" required minlength="5" placeholder="Contoh: Koreksi salah input nominal tagihan"></textarea></div>
         <button class="btn btn-primary btn-block" type="submit">Simpan Perubahan</button>
       </form>
     `, (el) => {
       el.querySelector('[data-close]').onclick = closeModal;
+      const baseEl = el.querySelector('#ei-base');
+      const discEl = el.querySelector('#ei-disc');
+      const targetValEl = el.querySelector('#ei-target-val');
+      const errEl = el.querySelector('#ei-err');
+      const updatePreview = () => {
+        const b = Number(baseEl.value || 0);
+        const d = Number(discEl.value || 0);
+        const t = b - d;
+        targetValEl.textContent = rupiah(t);
+        if (t <= 0) {
+          errEl.textContent = 'Target akhir harus lebih besar dari Rp0.';
+          errEl.classList.remove('hidden');
+        } else if (t < paidNow) {
+          errEl.textContent = `Target akhir (${rupiah(t)}) lebih kecil dari yang sudah masuk (${rupiah(paidNow)}). Jika ada salah input pembayaran, Void dulu pembayaran tersebut di halaman Detail Siswa.`;
+          errEl.classList.remove('hidden');
+        } else {
+          errEl.classList.add('hidden');
+        }
+      };
+      baseEl.oninput = updatePreview;
+      discEl.oninput = updatePreview;
       el.querySelector('#edit-inv-form').onsubmit = (e) => {
         e.preventDefault();
-        const base = Number(el.querySelector('#ei-base').value);
-        const disc = Number(el.querySelector('#ei-disc').value);
+        const base = Number(baseEl.value || 0);
+        const disc = Number(discEl.value || 0);
         const target = base - disc;
-        if (target < inv.paid_amount || target <= 0) {
-          toast('Target tidak boleh lebih kecil dari nominal yang sudah masuk.', 'error');
+        if (!Number.isFinite(target) || target <= 0 || target < paidNow) {
+          updatePreview();
+          toast('Periksa kembali nominal target tagihan.', 'error');
           return;
         }
         const reason = el.querySelector('#ei-reason').value.trim();
         inv.base_amount = base; inv.discount_amount = disc; inv.target_amount = target;
         inv.due_date = el.querySelector('#ei-due').value || null;
         syncInvoice(inv);
-        addAudit('invoice.updated_by_sachou', inv.invoice_number, reason);
+        addAudit('invoice.updated_by_sachou', inv.invoice_number, `${rupiah(target)}: ${reason}`);
         saveState();
         closeModal();
-        toast('Tagihan diperbarui & masuk Audit Log.', 'success');
+        toast('Nominal tagihan berhasil diperbarui.', 'success');
         render();
       };
     });
