@@ -5159,6 +5159,89 @@
     });
   }
 
+  function buildCashbookTrendSvg(allEntries, activeMonth) {
+    const months = [];
+    for (let d = -5; d <= 0; d++) months.push(shiftMonth(activeMonth, d));
+    const active = allEntries.filter((e) => e.status !== 'voided');
+    const series = months.map((m) => {
+      const mRows = active.filter((e) => (e.entry_date || '').startsWith(m));
+      const inc = mRows.filter((e) => e.type === 'pemasukan').reduce((a, e) => a + Number(e.amount || 0), 0);
+      const exp = mRows.filter((e) => e.type === 'pengeluaran').reduce((a, e) => a + Number(e.amount || 0), 0);
+      const label = new Date(Number(m.slice(0, 4)), Number(m.slice(5, 7)) - 1, 1)
+        .toLocaleDateString('id-ID', { month: 'short' });
+      return { month: m, label, inc, exp };
+    });
+    const maxVal = Math.max(0, ...series.map((s) => Math.max(s.inc, s.exp)));
+    if (maxVal === 0) {
+      return '<div class="cb-chart-empty">Belum ada transaksi kas dalam 6 bulan terakhir. Grafik terisi otomatis setelah catatan pertama disimpan.</div>';
+    }
+
+    const W = 360, H = 156, padTop = 18, padBot = 28, padX = 16;
+    const chartH = H - padTop - padBot;
+    const slotW = (W - padX * 2) / series.length;
+    const barW = Math.min(16, slotW * 0.28);
+    const gap = 3;
+
+    const gridLines = [0, 0.5, 1].map((t) => {
+      const y = padTop + chartH * (1 - t);
+      return `<line x1="${padX}" y1="${y.toFixed(1)}" x2="${W - padX}" y2="${y.toFixed(1)}" stroke="#CBD5E1" stroke-opacity="0.6" stroke-dasharray="3 3" stroke-width="1"/>`;
+    }).join('');
+
+    const bars = series.map((s, i) => {
+      const cx = padX + i * slotW + slotW / 2;
+      const hInc = s.inc > 0 ? Math.max(5, (s.inc / maxVal) * chartH) : 2;
+      const hExp = s.exp > 0 ? Math.max(5, (s.exp / maxVal) * chartH) : 2;
+      const isCur = s.month === activeMonth;
+      return `
+        <g>
+          <rect x="${(cx - barW - gap / 2).toFixed(1)}" y="${(padTop + chartH - hInc).toFixed(1)}" width="${barW}" height="${hInc.toFixed(1)}" rx="4" fill="#059669" fill-opacity="${isCur ? '1' : '0.78'}"/>
+          <rect x="${(cx + gap / 2).toFixed(1)}" y="${(padTop + chartH - hExp).toFixed(1)}" width="${barW}" height="${hExp.toFixed(1)}" rx="4" fill="#DC2626" fill-opacity="${isCur ? '1' : '0.78'}"/>
+          <text x="${cx.toFixed(1)}" y="${H - 9}" text-anchor="middle" font-size="10.5" font-weight="${isCur ? '700' : '500'}" fill="${isCur ? '#0F172A' : '#475569'}">${esc(s.label)}</text>
+        </g>
+      `;
+    }).join('');
+
+    return `
+      <svg class="bar-chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Grafik perbandingan pemasukan dan pengeluaran kas 6 bulan terakhir">
+        ${gridLines}
+        ${bars}
+      </svg>
+      <div class="cb-chart-legend">
+        <span><i class="cb-leg-dot" style="background:#059669;"></i>Pemasukan</span>
+        <span><i class="cb-leg-dot" style="background:#DC2626;"></i>Pengeluaran</span>
+        <span class="cb-leg-max">Puncak: ${esc(compactRupiah(maxVal))}</span>
+      </div>
+    `;
+  }
+
+  function buildCashbookCategoryHtml(activeScoped) {
+    const expenses = activeScoped.filter((e) => e.type === 'pengeluaran');
+    if (!expenses.length) {
+      return '<div class="cb-chart-empty">Belum ada pengeluaran pada periode ini.</div>';
+    }
+    const total = expenses.reduce((a, e) => a + Number(e.amount || 0), 0);
+    const byCat = new Map();
+    for (const e of expenses) {
+      const k = e.category || 'Lainnya';
+      byCat.set(k, (byCat.get(k) || 0) + Number(e.amount || 0));
+    }
+    const rows = [...byCat.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6);
+    const maxCat = Math.max(1, ...rows.map((r) => r[1]));
+    return rows.map(([cat, val]) => {
+      const share = total > 0 ? Math.round((val / total) * 100) : 0;
+      const width = Math.max(6, Math.round((val / maxCat) * 100));
+      return `
+        <div class="cls-prog-item">
+          <div class="cls-prog-top">
+            <span class="cb-cat-name"><strong>${esc(cat)}</strong></span>
+            <span><strong>${share}%</strong> · <small class="text-muted">${esc(compactRupiah(val))}</small></span>
+          </div>
+          <div class="cls-prog-track"><div class="cb-cat-fill" style="width:${width}%;"></div></div>
+        </div>
+      `;
+    }).join('');
+  }
+
   function renderCashbook(container) {
     const f = ui.cashbookFilter || (ui.cashbookFilter = { search: '', type: 'all', scope: 'month' });
     const allEntries = ensureCashbookArray();
@@ -5202,6 +5285,27 @@
         <button type="button" class="btn btn-success cb-cta-btn" id="btn-cb-add-income">${svgIcon('plus', 16)} Catat Pemasukan</button>
         <button type="button" class="btn btn-danger cb-cta-btn" id="btn-cb-add-expense">${svgIcon('plus', 16)} Catat Pengeluaran</button>
       </div>
+
+      <section class="charts-grid" aria-label="Grafik arus kas operasional">
+        <div class="card">
+          <div class="chart-head">
+            <div>
+              <div class="chart-title">Pemasukan vs Pengeluaran (6 Bulan)</div>
+              <div class="chart-sub">Membandingkan arus kas masuk dan keluar tiap bulan</div>
+            </div>
+          </div>
+          ${buildCashbookTrendSvg(allEntries, ui.month)}
+        </div>
+        <div class="card">
+          <div class="chart-head">
+            <div>
+              <div class="chart-title">Pengeluaran per Kategori</div>
+              <div class="chart-sub">${f.scope === 'all' ? 'Seluruh periode aktif' : `Periode ${esc(monthLabel(ui.month))}`}</div>
+            </div>
+          </div>
+          ${buildCashbookCategoryHtml(activeScoped)}
+        </div>
+      </section>
 
       <div class="card" style="padding:12px 14px;">
         <div class="cb-filter-row">
