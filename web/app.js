@@ -711,6 +711,29 @@
     if (db.waReminderSchedule) {
       await cloudUpsertTable('app_settings', [{ key: 'wa_reminder_schedule', value: db.waReminderSchedule, updated_at: nowIso }], 'key');
     }
+
+    if (Array.isArray(db.cashbook) && db.cashbook.length) {
+      const cbRows = db.cashbook.map((c) => ({
+        id: c.id,
+        entry_number: c.entry_number || '',
+        type: c.type || 'pengeluaran',
+        category: c.category || 'Lainnya',
+        title: c.title || '',
+        amount: Number(c.amount || 0),
+        entry_date: c.entry_date || null,
+        method: c.method || 'Tunai Kas',
+        notes: c.notes || null,
+        proof_name: c.proof_name || null,
+        has_proof: Boolean(c.proof_data_url),
+        status: c.status || 'active',
+        void_reason: c.void_reason || null,
+        created_by: c.created_by || null,
+        created_role: c.created_role || null,
+        created_at: c.created_at || nowIso,
+        updated_at: nowIso,
+      }));
+      await cloudUpsertTable('cashbook_entries', cbRows, 'id');
+    }
     return true;
   }
 
@@ -849,7 +872,7 @@
   const savedUi = (() => {
     try { return JSON.parse(localStorage.getItem(UI_STORAGE_KEY) || '{}') || {}; } catch (_) { return {}; }
   })();
-  const validTabs = ['home', 'students', 'verify', 'reports', 'audit'];
+  const validTabs = ['home', 'cashbook', 'students', 'verify', 'reports', 'audit'];
   const hashTab = (() => {
     try {
       const h = (window.location.hash || '').replace(/^#/, '').split('?')[0];
@@ -868,6 +891,7 @@
     auditRoleFilter: savedUi.auditRoleFilter || 'all',
     auditExpandedIds: {},
     reportFilter: { class_id: '', entry_year: '', method: '', date_from: '', date_to: '' },
+    cashbookFilter: { search: '', type: 'all', scope: 'month' },
     showReconInfo: false,
     apiUrl: localStorage.getItem(CFG.storageKeyApiUrl) || CFG.defaultApiBaseUrl || '',
     installBannerDismissed: false,
@@ -1045,6 +1069,7 @@
   }
   applyArchiveBatchV1(true);
   applyArchiveBatchV2(true);
+  if (!Array.isArray(db.cashbook)) db.cashbook = [];
   ensureAuditChain();
   const getStudent = (id) => db.students.find((s) => s.id === Number(id));
   const getClass = (id) => db.classes.find((c) => c.id === Number(id));
@@ -1754,6 +1779,9 @@
       search: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/>',
       zap: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
       trendingUp: '<polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/>',
+      wallet: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M16 12h4"/><path d="M2 10h20"/>',
+      download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/>',
+      x: '<path d="M18 6L6 18"/><path d="M6 6l12 12"/>',
       key: '<path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/>',
     };
     return `<svg ${attr}>${paths[name] || ''}</svg>`;
@@ -4819,6 +4847,495 @@
     });
   }
 
+  // ===================== KAS PEMASUKAN & PENGELUARAN =====================
+  const CASHBOOK_CATEGORIES = {
+    pemasukan: ['Operasional Lain', 'Dana Talang Masuk', 'Penjualan Modul / Seragam', 'Donasi / Hibah', 'Pengembalian Dana', 'Lainnya'],
+    pengeluaran: ['Gaji / Honor Sensei', 'Sewa & Utilitas', 'Konsumsi / Asrama', 'ATK & Perlengkapan', 'Operasional Jepang / COE', 'Transportasi', 'Perawatan Gedung', 'Lainnya'],
+  };
+
+  function ensureCashbookArray() {
+    if (!Array.isArray(db.cashbook)) db.cashbook = [];
+    return db.cashbook;
+  }
+
+  function showCashbookFormModal(initialType = 'pengeluaran', onSaved = null) {
+    let activeType = initialType === 'pemasukan' ? 'pemasukan' : 'pengeluaran';
+    let proofDataUrl = null;
+    let proofFileName = '';
+    const todayIso = new Date().toISOString().slice(0, 10);
+
+    openModal(`
+      <div class="modal-header">
+        <h3 id="cb-modal-title">${activeType === 'pengeluaran' ? 'Catat Pengeluaran Kas' : 'Catat Pemasukan Kas'}</h3>
+        <button type="button" class="btn btn-sm btn-outline" data-close aria-label="Tutup form">Tutup</button>
+      </div>
+
+      <div class="cb-type-switch" role="tablist" aria-label="Jenis transaksi kas">
+        <button type="button" role="tab" class="cb-type-btn ${activeType === 'pemasukan' ? 'active income' : ''}" data-cbtype="pemasukan" aria-selected="${activeType === 'pemasukan'}">Pemasukan</button>
+        <button type="button" role="tab" class="cb-type-btn ${activeType === 'pengeluaran' ? 'active expense' : ''}" data-cbtype="pengeluaran" aria-selected="${activeType === 'pengeluaran'}">Pengeluaran</button>
+      </div>
+
+      <form id="cb-form" novalidate>
+        <div id="cb-form-error" class="cb-error-box hidden" role="alert"></div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label for="cb-date">Tanggal Transaksi *</label>
+            <input id="cb-date" type="date" required value="${todayIso}"/>
+          </div>
+          <div class="field">
+            <label for="cb-amount">Nominal (Rp) *</label>
+            <input id="cb-amount" type="number" inputmode="numeric" min="1" step="1" required placeholder="Contoh: 250000"/>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="cb-title">Keperluan / Keterangan Singkat *</label>
+          <input id="cb-title" type="text" required maxlength="120" placeholder="Contoh: Pembelian kertas HVS dan tinta printer"/>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label for="cb-cat">Kategori *</label>
+            <select id="cb-cat" required></select>
+          </div>
+          <div class="field">
+            <label for="cb-method">Metode / Akun Kas *</label>
+            <select id="cb-method" required>
+              <option value="Tunai Kas">Tunai Kas</option>
+              <option value="Transfer BCA">Transfer BCA</option>
+              <option value="Transfer BRI">Transfer BRI</option>
+              <option value="Transfer BNI">Transfer BNI</option>
+              <option value="Transfer Mandiri">Transfer Mandiri</option>
+              <option value="SeaBank">SeaBank</option>
+              <option value="DANA">DANA</option>
+              <option value="Lainnya">Lainnya</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="cb-proof-input" id="cb-proof-label">Bukti Foto Pengeluaran (Wajib) *</label>
+          <input id="cb-proof-input" type="file" accept="image/jpeg,image/png,image/webp" capture="environment"/>
+          <small id="cb-proof-hint">Wajib unggah foto nota, struk, atau bukti transfer (JPG, PNG, WebP, maks. 2 MB).</small>
+          <div id="cb-proof-preview" class="cb-preview-wrap hidden">
+            <img id="cb-proof-img" alt="Pratinjau bukti transaksi kas" class="cb-preview-img" width="240" height="180"/>
+            <div class="cb-preview-meta">
+              <span id="cb-proof-name" class="cb-preview-name"></span>
+              <button type="button" class="btn btn-sm btn-outline-danger" id="cb-proof-remove">Hapus Foto</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="cb-notes">Catatan Tambahan (Opsional)</label>
+          <textarea id="cb-notes" rows="2" maxlength="300" placeholder="Nama toko, penerima, atau nomor nota jika ada"></textarea>
+        </div>
+
+        <button class="btn btn-primary btn-block cb-submit-btn" id="cb-submit" type="submit">
+          ${activeType === 'pengeluaran' ? 'Simpan Pengeluaran' : 'Simpan Pemasukan'}
+        </button>
+      </form>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      const titleEl = el.querySelector('#cb-modal-title');
+      const catSel = el.querySelector('#cb-cat');
+      const proofLabel = el.querySelector('#cb-proof-label');
+      const proofHint = el.querySelector('#cb-proof-hint');
+      const proofInput = el.querySelector('#cb-proof-input');
+      const previewWrap = el.querySelector('#cb-proof-preview');
+      const previewImg = el.querySelector('#cb-proof-img');
+      const previewName = el.querySelector('#cb-proof-name');
+      const removeBtn = el.querySelector('#cb-proof-remove');
+      const submitBtn = el.querySelector('#cb-submit');
+      const errorBox = el.querySelector('#cb-form-error');
+
+      const showError = (msg) => {
+        if (!msg) {
+          errorBox.textContent = '';
+          errorBox.classList.add('hidden');
+          return;
+        }
+        errorBox.textContent = msg;
+        errorBox.classList.remove('hidden');
+      };
+
+      const syncTypeUi = () => {
+        const isExp = activeType === 'pengeluaran';
+        titleEl.textContent = isExp ? 'Catat Pengeluaran Kas' : 'Catat Pemasukan Kas';
+        catSel.innerHTML = CASHBOOK_CATEGORIES[activeType].map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+        proofLabel.textContent = isExp ? 'Bukti Foto Pengeluaran (Wajib) *' : 'Bukti Foto Pemasukan (Opsional)';
+        proofHint.textContent = isExp
+          ? 'Wajib unggah foto nota, struk, atau bukti transfer (JPG, PNG, WebP, maks. 2 MB).'
+          : 'Opsional: unggah foto nota atau bukti penerimaan (JPG, PNG, WebP, maks. 2 MB).';
+        submitBtn.textContent = isExp ? 'Simpan Pengeluaran' : 'Simpan Pemasukan';
+        el.querySelectorAll('[data-cbtype]').forEach((b) => {
+          const isMatch = b.dataset.cbtype === activeType;
+          b.classList.toggle('active', isMatch);
+          b.classList.toggle('income', isMatch && activeType === 'pemasukan');
+          b.classList.toggle('expense', isMatch && activeType === 'pengeluaran');
+          b.setAttribute('aria-selected', String(isMatch));
+        });
+        showError('');
+      };
+
+      el.querySelectorAll('[data-cbtype]').forEach((b) => {
+        b.onclick = () => {
+          activeType = b.dataset.cbtype;
+          syncTypeUi();
+        };
+      });
+      syncTypeUi();
+
+      const allowedMimes = new Set(['image/jpeg', 'image/png', 'image/webp']);
+      proofInput.onchange = () => {
+        showError('');
+        const file = proofInput.files && proofInput.files[0];
+        if (!file) {
+          proofDataUrl = null;
+          proofFileName = '';
+          previewWrap.classList.add('hidden');
+          return;
+        }
+        if (!allowedMimes.has(file.type)) {
+          proofInput.value = '';
+          proofDataUrl = null;
+          proofFileName = '';
+          previewWrap.classList.add('hidden');
+          showError('Format bukti harus berupa foto JPG, PNG, atau WebP.');
+          return;
+        }
+        if (file.size > 2 * 1024 * 1024) {
+          proofInput.value = '';
+          proofDataUrl = null;
+          proofFileName = '';
+          previewWrap.classList.add('hidden');
+          showError('Ukuran foto terlalu besar. Maksimal 2 MB.');
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = () => {
+          proofDataUrl = reader.result;
+          proofFileName = file.name;
+          previewImg.src = proofDataUrl;
+          previewName.textContent = file.name;
+          previewWrap.classList.remove('hidden');
+        };
+        reader.onerror = () => {
+          showError('Gagal membaca file foto. Silakan pilih ulang.');
+        };
+        reader.readAsDataURL(file);
+      };
+
+      removeBtn.onclick = () => {
+        proofInput.value = '';
+        proofDataUrl = null;
+        proofFileName = '';
+        previewWrap.classList.add('hidden');
+      };
+
+      el.querySelector('#cb-form').onsubmit = (e) => {
+        e.preventDefault();
+        showError('');
+        const entryDate = el.querySelector('#cb-date').value;
+        const amount = Math.round(Number(el.querySelector('#cb-amount').value || 0));
+        const title = el.querySelector('#cb-title').value.trim();
+        const category = catSel.value;
+        const method = el.querySelector('#cb-method').value;
+        const notes = el.querySelector('#cb-notes').value.trim();
+
+        if (!entryDate) { showError('Tanggal transaksi wajib diisi.'); return; }
+        if (!Number.isFinite(amount) || amount <= 0) { showError('Nominal harus lebih dari Rp0.'); return; }
+        if (title.length < 3) { showError('Isi keperluan minimal 3 karakter.'); return; }
+        if (activeType === 'pengeluaran' && !proofDataUrl) {
+          showError('Bukti foto wajib diunggah untuk setiap transaksi pengeluaran.');
+          proofInput.focus();
+          return;
+        }
+
+        const list = ensureCashbookArray();
+        const id = nextId(list);
+        const yr = entryDate.slice(0, 4) || String(new Date().getFullYear());
+        const entry = {
+          id,
+          entry_number: `KAS-${yr}-${String(id).padStart(6, '0')}`,
+          type: activeType,
+          category,
+          title,
+          amount,
+          entry_date: entryDate,
+          method,
+          notes,
+          proof_data_url: proofDataUrl || null,
+          proof_name: proofFileName || null,
+          created_by: session?.user?.name || 'Admin',
+          created_role: session?.user?.role || 'admin',
+          created_at: new Date().toISOString(),
+          status: 'active',
+          void_reason: null,
+        };
+        list.push(entry);
+        addAudit(
+          activeType === 'pengeluaran' ? 'cashbook.expense_created' : 'cashbook.income_created',
+          entry.entry_number,
+          `${activeType === 'pengeluaran' ? 'Pengeluaran' : 'Pemasukan'} ${title} (${rupiah(amount)}) via ${method}${proofFileName ? ' | Bukti: ' + proofFileName : ''}`
+        );
+        saveState();
+        closeModal();
+        toast(`${activeType === 'pengeluaran' ? 'Pengeluaran' : 'Pemasukan'} ${rupiah(amount)} berhasil dicatat.`, 'success');
+        if (onSaved) onSaved();
+        else render();
+      };
+    });
+  }
+
+  function showCashbookProofModal(entry) {
+    if (!entry) return;
+    openModal(`
+      <div class="modal-header">
+        <h3>Bukti ${entry.type === 'pengeluaran' ? 'Pengeluaran' : 'Pemasukan'}</h3>
+        <button type="button" class="btn btn-sm btn-outline" data-close aria-label="Tutup bukti">Tutup</button>
+      </div>
+      <div class="proof-meta" style="margin-bottom:10px;">
+        <div class="kv-row"><span>Nomor Kas</span><code>${esc(entry.entry_number)}</code></div>
+        <div class="kv-row"><span>Keperluan</span><strong>${esc(entry.title)}</strong></div>
+        <div class="kv-row"><span>Kategori / Metode</span><strong>${esc(entry.category)} · ${esc(entry.method)}</strong></div>
+        <div class="kv-row"><span>Tanggal</span><strong>${esc(fmtDate(entry.entry_date))}</strong></div>
+        <div class="kv-row"><span>Nominal</span><strong class="${entry.type === 'pengeluaran' ? 'text-danger' : 'text-success'}">${entry.type === 'pengeluaran' ? '-' : '+'}${rupiah(entry.amount)}</strong></div>
+        <div class="kv-row"><span>Dicatat oleh</span><strong>${esc(entry.created_by || '-')}</strong></div>
+        ${entry.notes ? `<div class="kv-row"><span>Catatan</span><strong>${esc(entry.notes)}</strong></div>` : ''}
+        ${entry.status === 'voided' ? `<div class="kv-row"><span>Alasan Void</span><strong class="text-danger">${esc(entry.void_reason || '-')}</strong></div>` : ''}
+      </div>
+      <div class="proof-viewer">
+        ${entry.proof_data_url
+          ? `<img src="${entry.proof_data_url}" alt="Bukti transaksi ${esc(entry.entry_number)}" class="proof-img"/>`
+          : `<div class="empty" style="color:#CBD5E1;">Tidak ada foto bukti yang dilampirkan.</div>`}
+      </div>
+      ${entry.proof_data_url ? `
+        <div class="btn-row" style="margin-top:10px;justify-content:flex-end;">
+          <a class="btn btn-sm btn-primary" href="${entry.proof_data_url}" download="${esc(entry.proof_name || entry.entry_number + '.jpg')}">Unduh Foto Bukti</a>
+        </div>
+      ` : ''}
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+    });
+  }
+
+  function showVoidCashbookModal(entry, onDone) {
+    if (!requireSachou('Void Catatan Kas')) return;
+    openModal(`
+      <div class="modal-header">
+        <h3>Batalkan (Void) Catatan Kas</h3>
+        <button type="button" class="btn btn-sm btn-outline" data-close aria-label="Tutup">Tutup</button>
+      </div>
+      <div class="proof-meta" style="margin-bottom:10px;">
+        <div class="kv-row"><span>Nomor Kas</span><code>${esc(entry.entry_number)}</code></div>
+        <div class="kv-row"><span>Keperluan</span><strong>${esc(entry.title)}</strong></div>
+        <div class="kv-row"><span>Nominal</span><strong>${rupiah(entry.amount)}</strong></div>
+      </div>
+      <form id="cb-void-form">
+        <div class="field">
+          <label for="cb-void-reason">Alasan Pembatalan (Wajib) *</label>
+          <textarea id="cb-void-reason" rows="3" required minlength="5" placeholder="Contoh: Salah input nominal, diganti catatan baru"></textarea>
+        </div>
+        <button class="btn btn-danger btn-block" type="submit">Konfirmasi Void Catatan</button>
+      </form>
+    `, (el) => {
+      el.querySelector('[data-close]').onclick = closeModal;
+      el.querySelector('#cb-void-form').onsubmit = (e) => {
+        e.preventDefault();
+        const reason = el.querySelector('#cb-void-reason').value.trim();
+        if (reason.length < 5) { toast('Alasan void minimal 5 karakter.', 'error'); return; }
+        entry.status = 'voided';
+        entry.void_reason = reason;
+        entry.voided_by = session?.user?.name || 'Sachou';
+        entry.voided_at = new Date().toISOString();
+        addAudit('cashbook.voided_by_sachou', entry.entry_number, `Void ${entry.type} ${entry.title} (${rupiah(entry.amount)}): ${reason}`);
+        saveState();
+        closeModal();
+        toast('Catatan kas dibatalkan dan tercatat di Audit Log.', 'success');
+        if (onDone) onDone();
+      };
+    });
+  }
+
+  function renderCashbook(container) {
+    const f = ui.cashbookFilter || (ui.cashbookFilter = { search: '', type: 'all', scope: 'month' });
+    const allEntries = ensureCashbookArray();
+    const scopedEntries = f.scope === 'all'
+      ? allEntries
+      : allEntries.filter((e) => (e.entry_date || '').startsWith(ui.month));
+
+    const activeScoped = scopedEntries.filter((e) => e.status !== 'voided');
+    const totalIncome = activeScoped.filter((e) => e.type === 'pemasukan').reduce((a, e) => a + Number(e.amount || 0), 0);
+    const totalExpense = activeScoped.filter((e) => e.type === 'pengeluaran').reduce((a, e) => a + Number(e.amount || 0), 0);
+    const netBalance = totalIncome - totalExpense;
+    const hideAmt = ui.hideBalance === true;
+    const mask = (v) => hideAmt ? 'Rp •••.•••' : v;
+
+    container.innerHTML = `
+      <div class="month-pill-bar">
+        <button type="button" class="month-nav-btn" id="cb-m-prev" ${f.scope === 'all' ? 'disabled' : ''}>‹ Sebelumnya</button>
+        <strong>${f.scope === 'all' ? 'Semua Periode' : esc(monthLabel(ui.month))}</strong>
+        <button type="button" class="month-nav-btn" id="cb-m-next" ${f.scope === 'all' ? 'disabled' : ''}>Berikutnya ›</button>
+      </div>
+
+      <section class="bank-hero-clean">
+        <div class="bank-hero-top">
+          <span class="bank-hero-label">Saldo Bersih Kas Operasional</span>
+          <button type="button" class="bank-eye-btn" id="cb-toggle-eye">${svgIcon(hideAmt ? 'eye' : 'eyeOff', 13)} ${hideAmt ? 'Show' : 'Hide'}</button>
+        </div>
+        <div class="bank-hero-amount">${mask(signedRupiah(netBalance).replace(/^\+/, ''))}</div>
+        <div class="bank-hero-grid3" style="grid-template-columns:repeat(2,minmax(0,1fr));">
+          <div>
+            <div class="bh-lbl">Total Pemasukan</div>
+            <div class="bh-val" style="color:#6EE7B7;">+${mask(rupiah(totalIncome))}</div>
+          </div>
+          <div style="text-align:right;">
+            <div class="bh-lbl" style="justify-content:flex-end;">Total Pengeluaran</div>
+            <div class="bh-val" style="color:#FDA4AF;">-${mask(rupiah(totalExpense))}</div>
+          </div>
+        </div>
+      </section>
+
+      <div class="cb-cta-grid">
+        <button type="button" class="btn btn-success cb-cta-btn" id="btn-cb-add-income">${svgIcon('plus', 16)} Catat Pemasukan</button>
+        <button type="button" class="btn btn-danger cb-cta-btn" id="btn-cb-add-expense">${svgIcon('plus', 16)} Catat Pengeluaran</button>
+      </div>
+
+      <div class="card" style="padding:12px 14px;">
+        <div class="cb-filter-row">
+          <div class="search-icon-wrap" style="flex:1;min-width:160px;">
+            <span class="search-ico">${svgIcon('search', 14)}</span>
+            <input id="cb-search" type="search" value="${esc(f.search)}" placeholder="Cari keperluan, kode KAS, atau kategori..." aria-label="Cari catatan kas"/>
+          </div>
+          <button type="button" class="btn btn-sm btn-outline" id="cb-scope-toggle">${f.scope === 'all' ? 'Filter Bulanan' : 'Semua Bulan'}</button>
+          <button type="button" class="btn btn-sm btn-outline-primary" id="cb-export-xls">${svgIcon('download', 14)} Excel</button>
+        </div>
+        <div class="tabs" style="margin:10px 0 0;padding-bottom:2px;">
+          ${[['all', 'Semua'], ['pemasukan', 'Pemasukan'], ['pengeluaran', 'Pengeluaran'], ['voided', 'Dibatalkan']].map(([k, lbl]) => `
+            <button type="button" class="tab-btn ${f.type === k ? 'active' : ''}" data-cbfilter="${k}">${lbl}</button>
+          `).join('')}
+        </div>
+      </div>
+
+      <div id="cb-list-wrap"></div>
+    `;
+
+    const listWrap = container.querySelector('#cb-list-wrap');
+    const getFiltered = () => {
+      const q = (f.search || '').trim().toLowerCase();
+      return [...scopedEntries]
+        .sort((a, b) => String(b.entry_date || '').localeCompare(String(a.entry_date || '')) || Number(b.id || 0) - Number(a.id || 0))
+        .filter((e) => {
+          if (f.type === 'voided' && e.status !== 'voided') return false;
+          if (f.type === 'pemasukan' && (e.type !== 'pemasukan' || e.status === 'voided')) return false;
+          if (f.type === 'pengeluaran' && (e.type !== 'pengeluaran' || e.status === 'voided')) return false;
+          if (q && !`${e.title} ${e.category} ${e.entry_number} ${e.method} ${e.created_by || ''}`.toLowerCase().includes(q)) return false;
+          return true;
+        });
+    };
+
+    const drawList = () => {
+      const rows = getFiltered();
+      if (!rows.length) {
+        const isFiltered = Boolean(f.search || f.type !== 'all');
+        listWrap.innerHTML = `
+          <div class="card empty">
+            <strong style="display:block;color:#0F172A;margin-bottom:4px;">${isFiltered ? 'Tidak ada catatan kas sesuai filter' : 'Belum ada catatan pemasukan atau pengeluaran'}</strong>
+            <span>${isFiltered ? 'Ubah kata kunci pencarian atau pilih filter Semua.' : 'Gunakan tombol Catat Pemasukan atau Catat Pengeluaran di atas. Setiap pengeluaran wajib menyertakan foto nota atau bukti.'}</span>
+          </div>
+        `;
+        return;
+      }
+
+      listWrap.innerHTML = rows.map((e) => {
+        const isExp = e.type === 'pengeluaran';
+        const isVoid = e.status === 'voided';
+        return `
+          <article class="card compact-card ${isVoid ? 'cb-card-void' : ''}">
+            <div class="item-head" style="align-items:flex-start;">
+              <div style="min-width:0;">
+                <div class="item-title" style="font-size:13.5px;overflow-wrap:anywhere;">${esc(e.title)}</div>
+                <div class="item-meta"><code>${esc(e.entry_number)}</code> · ${esc(fmtDate(e.entry_date))} · ${esc(e.category)} · ${esc(e.method)}</div>
+              </div>
+              <div style="text-align:right;flex-shrink:0;">
+                <strong class="${isVoid ? 'text-muted' : (isExp ? 'text-danger' : 'text-success')}" style="font-size:13.5px;display:block;${isVoid ? 'text-decoration:line-through;' : ''}">${isExp ? '-' : '+'}${mask(rupiah(e.amount))}</strong>
+                <span class="badge ${isVoid ? 'b-batal' : (isExp ? 'b-terlambat' : 'b-lunas')}" style="font-size:9.5px;">${isVoid ? 'Void' : (isExp ? 'Pengeluaran' : 'Pemasukan')}</span>
+              </div>
+            </div>
+            <div class="compact-foot">
+              <span class="item-meta">Oleh: ${esc(e.created_by || '-')}${e.proof_data_url ? ' · Bukti foto terlampir' : (isExp ? ' · Tanpa bukti' : '')}</span>
+              <div class="btn-row" style="gap:6px;">
+                ${e.proof_data_url ? `<button type="button" class="btn btn-sm btn-outline-primary" data-cb-proof="${e.id}">Lihat Bukti</button>` : ''}
+                ${!isVoid && isSachou() ? `<button type="button" class="btn btn-sm btn-outline-danger" data-cb-void="${e.id}">Void</button>` : ''}
+              </div>
+            </div>
+          </article>
+        `;
+      }).join('');
+
+      listWrap.querySelectorAll('[data-cb-proof]').forEach((b) => {
+        b.onclick = () => showCashbookProofModal(allEntries.find((x) => x.id === Number(b.dataset.cbProof)));
+      });
+      listWrap.querySelectorAll('[data-cb-void]').forEach((b) => {
+        b.onclick = () => showVoidCashbookModal(allEntries.find((x) => x.id === Number(b.dataset.cbVoid)), () => renderCashbook(container));
+      });
+    };
+
+    drawList();
+
+    container.querySelector('#cb-m-prev').onclick = () => { ui.month = shiftMonth(ui.month, -1); render(); };
+    container.querySelector('#cb-m-next').onclick = () => { ui.month = shiftMonth(ui.month, 1); render(); };
+    container.querySelector('#cb-toggle-eye').onclick = () => { ui.hideBalance = !ui.hideBalance; renderCashbook(container); };
+    container.querySelector('#btn-cb-add-income').onclick = () => showCashbookFormModal('pemasukan', () => renderCashbook(container));
+    container.querySelector('#btn-cb-add-expense').onclick = () => showCashbookFormModal('pengeluaran', () => renderCashbook(container));
+    container.querySelector('#cb-scope-toggle').onclick = () => { f.scope = f.scope === 'all' ? 'month' : 'all'; renderCashbook(container); };
+    container.querySelector('#cb-search').oninput = (e) => { f.search = e.target.value; drawList(); };
+    container.querySelectorAll('[data-cbfilter]').forEach((b) => {
+      b.onclick = () => {
+        f.type = b.dataset.cbfilter;
+        container.querySelectorAll('[data-cbfilter]').forEach((x) => x.classList.toggle('active', x === b));
+        drawList();
+      };
+    });
+    container.querySelector('#cb-export-xls').onclick = () => {
+      const rows = getFiltered();
+      if (!rows.length) { toast('Tidak ada data kas untuk diekspor.', 'error'); return; }
+      const doc = {
+        title: 'LAPORAN PEMASUKAN & PENGELUARAN KAS',
+        subtitle: f.scope === 'all' ? 'Semua Periode' : `Bulan ${monthLabel(ui.month)}`,
+        summary: [
+          ['Total Pemasukan', rupiah(totalIncome), 'success'],
+          ['Total Pengeluaran', rupiah(totalExpense), 'danger'],
+          ['Saldo Bersih', signedRupiah(netBalance), netBalance < 0 ? 'danger' : 'success'],
+          ['Jumlah Catatan', `${rows.length} transaksi`],
+        ],
+        columns: [
+          { label: 'No', align: 'center' },
+          { label: 'Tanggal', nowrap: true },
+          { label: 'Nomor Kas', nowrap: true },
+          { label: 'Jenis', nowrap: true },
+          { label: 'Kategori' },
+          { label: 'Keperluan' },
+          { label: 'Metode', nowrap: true },
+          { label: 'Nominal', align: 'right', type: 'money' },
+          { label: 'Bukti Foto', nowrap: true },
+          { label: 'Status', nowrap: true },
+        ],
+        rows: rows.map((r, i) => [
+          i + 1, fmtDate(r.entry_date), r.entry_number,
+          r.type === 'pengeluaran' ? 'Pengeluaran' : 'Pemasukan',
+          r.category, r.title, r.method, r.amount,
+          r.proof_data_url ? (r.proof_name || 'Ada') : 'Tidak ada',
+          r.status === 'voided' ? 'Void' : 'Aktif',
+        ]),
+        totals: ['', '', '', '', '', 'SALDO BERSIH', '', netBalance, '', ''],
+      };
+      downloadExcelReport(`laporan-kas-${f.scope === 'all' ? 'semua' : ui.month}`, doc);
+    };
+  }
+
   // ===================== AUDIT LOG (HASH-CHAIN IMMUTABLE) =====================
   function renderAuditLogs(container) {
     const check = verifyAuditChain();
@@ -4937,6 +5454,7 @@
 
     const pageTitles = {
       home: ['LPK TEC - Keuangan', 'Dashboard arus kas & pembayaran siswa'],
+      cashbook: ['Pemasukan & Pengeluaran', 'Catat arus kas operasional dengan bukti foto wajib'],
       students: ['Data Siswa & Tagihan', 'Kelola siswa, import CSV/Excel, dan penempatan Jepang'],
       verify: ['Verifikasi Transfer Manual', 'Antrian bukti transfer siswa & persetujuan Sachou'],
       reports: ['Laporan Keuangan', 'Unduh PDF resmi & Excel rapi dengan tanda tangan'],
@@ -4986,11 +5504,12 @@
               <span>Sistem Keuangan LPK</span>
             </div>
           </div>
-          <button class="nav-item ${ui.tab === 'home' ? 'active' : ''}" data-t="home"><span class="nav-ico">${svgIcon('home', 19)}</span><span class="nav-label-mobile">Dashboard</span><span class="nav-label-desktop">Dashboard</span></button>
-          <button class="nav-item ${ui.tab === 'students' ? 'active' : ''}" data-t="students"><span class="nav-ico">${svgIcon('users', 19)}</span><span class="nav-label-mobile">Siswa</span><span class="nav-label-desktop">Data Siswa</span></button>
-          <button class="nav-item ${ui.tab === 'verify' ? 'active' : ''}" data-t="verify"><span class="nav-ico">${svgIcon('checkSquare', 19)}</span><span class="nav-label-mobile">Verifikasi</span><span class="nav-label-desktop">Verifikasi Manual</span>${pendingVerify ? `<span class="nav-dot">${pendingVerify}</span>` : ''}</button>
-          <button class="nav-item ${ui.tab === 'reports' ? 'active' : ''}" data-t="reports"><span class="nav-ico">${svgIcon('fileText', 19)}</span><span class="nav-label-mobile">Laporan</span><span class="nav-label-desktop">Laporan Keuangan</span></button>
-          <button class="nav-item ${ui.tab === 'audit' ? 'active' : ''}" data-t="audit"><span class="nav-ico">${svgIcon('shield', 19)}</span><span class="nav-label-mobile">Audit</span><span class="nav-label-desktop">Audit Log</span></button>
+          <button class="nav-item ${ui.tab === 'home' ? 'active' : ''}" data-t="home" ${ui.tab === 'home' ? 'aria-current="page"' : ''}><span class="nav-ico" aria-hidden="true">${svgIcon('home', 19)}</span><span class="nav-label-mobile">Dashboard</span><span class="nav-label-desktop">Dashboard</span></button>
+          <button class="nav-item ${ui.tab === 'cashbook' ? 'active' : ''}" data-t="cashbook" ${ui.tab === 'cashbook' ? 'aria-current="page"' : ''}><span class="nav-ico" aria-hidden="true">${svgIcon('wallet', 19)}</span><span class="nav-label-mobile">Kas</span><span class="nav-label-desktop">Pemasukan &amp; Pengeluaran</span></button>
+          <button class="nav-item ${ui.tab === 'students' ? 'active' : ''}" data-t="students" ${ui.tab === 'students' ? 'aria-current="page"' : ''}><span class="nav-ico" aria-hidden="true">${svgIcon('users', 19)}</span><span class="nav-label-mobile">Siswa</span><span class="nav-label-desktop">Data Siswa</span></button>
+          <button class="nav-item ${ui.tab === 'verify' ? 'active' : ''}" data-t="verify" ${ui.tab === 'verify' ? 'aria-current="page"' : ''}><span class="nav-ico" aria-hidden="true">${svgIcon('checkSquare', 19)}</span><span class="nav-label-mobile">Verifikasi</span><span class="nav-label-desktop">Verifikasi Manual</span>${pendingVerify ? `<span class="nav-dot">${pendingVerify}</span>` : ''}</button>
+          <button class="nav-item ${ui.tab === 'reports' ? 'active' : ''}" data-t="reports" ${ui.tab === 'reports' ? 'aria-current="page"' : ''}><span class="nav-ico" aria-hidden="true">${svgIcon('fileText', 19)}</span><span class="nav-label-mobile">Laporan</span><span class="nav-label-desktop">Laporan Keuangan</span></button>
+          <button class="nav-item ${ui.tab === 'audit' ? 'active' : ''}" data-t="audit" ${ui.tab === 'audit' ? 'aria-current="page"' : ''}><span class="nav-ico" aria-hidden="true">${svgIcon('shield', 19)}</span><span class="nav-label-mobile">Audit</span><span class="nav-label-desktop">Audit Log</span></button>
           <div class="sidebar-user">
             <strong>${esc(session.user.name)}</strong>
             <small>${esc(session.user.email)}</small>
@@ -5009,6 +5528,7 @@
 
     const view = document.getElementById('view-root');
     if (ui.tab === 'home') renderHome(view);
+    else if (ui.tab === 'cashbook') renderCashbook(view);
     else if (ui.tab === 'students') {
       if (ui.studentDetailId) renderStudentDetail(view, ui.studentDetailId);
       else renderStudents(view);
@@ -5057,6 +5577,13 @@
 
   window.addEventListener('focus', () => {
     if (isCloudEnabled()) cloudPullState(true);
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      const root = document.getElementById('modal-root');
+      if (root && !root.classList.contains('hidden')) closeModal();
+    }
   });
 
   startCloudSyncLoop();

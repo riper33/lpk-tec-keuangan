@@ -82,6 +82,33 @@ create table if not exists public.app_settings (
   updated_at timestamptz not null default now()
 );
 
+-- 7. Tabel Kas Pemasukan & Pengeluaran Operasional
+create table if not exists public.cashbook_entries (
+  id integer primary key,
+  entry_number text not null,
+  type text not null check (type in ('pemasukan', 'pengeluaran')),
+  category text not null default 'Lainnya',
+  title text not null,
+  amount numeric not null default 0,
+  entry_date text,
+  method text not null default 'Tunai Kas',
+  notes text,
+  proof_name text,
+  has_proof boolean not null default false,
+  status text not null default 'active',
+  void_reason text,
+  created_by text,
+  created_role text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_cashbook_entry_date on public.cashbook_entries (entry_date desc);
+create index if not exists idx_cashbook_type on public.cashbook_entries (type);
+alter table public.cashbook_entries enable row level security;
+drop policy if exists "lpk_cashbook_entries_all" on public.cashbook_entries;
+create policy "lpk_cashbook_entries_all" on public.cashbook_entries for all using (true) with check (true);
+
 -- Indexes
 create index if not exists idx_students_class_id on public.students (class_id);
 create index if not exists idx_invoices_student_id on public.invoices (student_id);
